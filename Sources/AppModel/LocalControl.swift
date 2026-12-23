@@ -1,0 +1,174 @@
+import Foundation
+import Combine
+import Darwin
+
+/// Serves `CommandRequest`s, one JSON line each, and `watch` streams. Runs while "Allow Local Control" is on.
+@MainActor
+public final class LocalControlServer {
+    public let path: String
+    private let center: CommandCenter
+    private let state: AppState
+    private var listenFD: Int32 = -1
+    private var acceptSource: DispatchSourceRead?
+    private var clients: [Int32: Client] = [:]
+    private var watchBag: AnyCancellable?
+    private var watchPending = false
+
+    final class Client {
+        let fd: Int32
+        var source: DispatchSourceRead?
+        var buffer = Data()
+        var watching = false
+        init(fd: Int32) { self.fd = fd }
+    }
+
+    public init(center: CommandCenter, state: AppState, path: String = LocalControlPath.socket()) {
+        self.center = center
+        self.state = state
+        self.path = path
+    }
+
+    public var isRunning: Bool { listenFD >= 0 }
+    public var clientCount: Int { clients.count }
+
+    @discardableResult public func start() -> Bool {
+        guard listenFD < 0 else { return true }
+        let dir = (path as NSString).deletingLastPathComponent
+        try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        unlink(path)
+        let fd = socket(AF_UNIX, SOCK_STREAM, 0)
+        guard fd >= 0 else { return false }
+        var addr = sockaddr_un()
+        addr.sun_family = sa_family_t(AF_UNIX)
+        let bytes = Array(path.utf8)
+        guard bytes.count < MemoryLayout.size(ofValue: addr.sun_path) else { close(fd); return false }
+        withUnsafeMutableBytes(of: &addr.sun_path) { raw in
+            raw.copyBytes(from: bytes)
+            raw[bytes.count] = 0
+        }
+        let old = umask(0o077)
+        let ok = withUnsafePointer(to: &addr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { bind(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size)) }
+        }
+        umask(old)
+        guard ok == 0, listen(fd, 8) == 0 else { close(fd); return false }
+        chmod(path, 0o600)
+        _ = fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK)
+        listenFD = fd
+        let src = DispatchSource.makeReadSource(fileDescriptor: fd, queue: .main)
+        src.setEventHandler { [weak self] in MainActor.assumeIsolated { self?.acceptClient() } }
+        src.resume()
+        acceptSource = src
+        watchBag = state.objectWillChange.sink { [weak self] _ in
+            DispatchQueue.main.async { MainActor.assumeIsolated { self?.scheduleWatch() } }
+        }
+        return true
+    }
+
+    /// Stops listening and ends every session (turning the switch off ends active sessions, J-07).
+    public func stop() {
+        acceptSource?.cancel(); acceptSource = nil
+        if listenFD >= 0 { close(listenFD); listenFD = -1 }
+        for c in clients.values { drop(c) }
+        clients = [:]
+        watchBag = nil
+        unlink(path)
+    }
+
+    private func acceptClient() {
+        let fd = accept(listenFD, nil, nil)
+        guard fd >= 0 else { return }
+        // Only this user's own processes may talk to the app.
+        var uid: uid_t = 0, gid: gid_t = 0
+        guard getpeereid(fd, &uid, &gid) == 0, uid == getuid() else { close(fd); return }
+        var on: Int32 = 1
+        setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &on, socklen_t(MemoryLayout<Int32>.size))
+        _ = fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK)
+        let c = Client(fd: fd)
+        let src = DispatchSource.makeReadSource(fileDescriptor: fd, queue: .main)
+        src.setEventHandler { [weak self, weak c] in
+            guard let c else { return }
+            MainActor.assumeIsolated { self?.read(c) }
+        }
+        src.resume()
+        c.source = src
+        clients[fd] = c
+    }
+
+    private func read(_ c: Client) {
+        var buf = [UInt8](repeating: 0, count: 16384)
+        let n = Darwin.read(c.fd, &buf, buf.count)
+        if n <= 0 {
+            if n == 0 || (errno != EAGAIN && errno != EINTR) { drop(c); clients[c.fd] = nil }
+            return
+        }
+        c.buffer.append(contentsOf: buf[0..<n])
+        if c.buffer.count > 1_000_000 { drop(c); clients[c.fd] = nil; return }
+        while let nl = c.buffer.firstIndex(of: 0x0A) {
+            let line = c.buffer[c.buffer.startIndex..<nl]
+            c.buffer.removeSubrange(c.buffer.startIndex...nl)
+            handle(Data(line), c)
+        }
+    }
+
+    private func handle(_ line: Data, _ c: Client) {
+        guard let req = try? JSONDecoder().decode(CommandRequest.self, from: line) else {
+            send(CommandResult.fail(.invalidArguments, "The request wasn't understood."), to: c)
+            return
+        }
+        if req.args.first == "watch" {
+            guard req.protocolVersion == CommandCenter.protocolVersion else { send(center.run(req), to: c); return }
+            c.watching = true
+            sendLine(center.snapshot(), to: c)
+            return
+        }
+        center.run(req) { [weak self, weak c] result in
+            guard let self, let c, self.clients[c.fd] === c else { return }
+            self.send(result, to: c)
+        }
+    }
+
+    private func scheduleWatch() {
+        guard !watchPending, clients.values.contains(where: \.watching) else { return }
+        watchPending = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.watchPending = false
+                let snap = self.center.snapshot()
+                for c in self.clients.values where c.watching { self.sendLine(snap, to: c) }
+            }
+        }
+    }
+
+    private func send(_ r: CommandResult, to c: Client) {
+        guard let d = try? JSONEncoder().encode(r) else { return }
+        write(d, to: c)
+    }
+
+    private func sendLine(_ j: JSON, to c: Client) {
+        guard let d = try? JSONEncoder().encode(j) else { return }
+        write(d, to: c)
+    }
+
+    private func write(_ d: Data, to c: Client) {
+        var out = d; out.append(0x0A)
+        let ok = out.withUnsafeBytes { raw -> Bool in
+            var off = 0
+            while off < raw.count {
+                let n = Darwin.write(c.fd, raw.baseAddress! + off, raw.count - off)
+                if n > 0 { off += n; continue }
+                if n < 0 && (errno == EAGAIN || errno == EINTR) { usleep(1000); continue }
+                return false
+            }
+            return true
+        }
+        if !ok { drop(c); clients[c.fd] = nil }
+    }
+
+    private func drop(_ c: Client) {
+        c.source?.cancel(); c.source = nil
+        close(c.fd)
+    }
+}
+
