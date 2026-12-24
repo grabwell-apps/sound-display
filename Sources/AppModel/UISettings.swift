@@ -167,7 +167,8 @@ public struct UISettings: Codable, Equatable, Sendable {
     public var hudEnabled = true
     public var hudDetail = true
     public var hudPosition: HUDPosition = .bottom
-    public var hudHideInFullScreen = true
+    /// Off by default: the HUD shows over full-screen apps too, as Tutti 2.3.2 does (code-findings, not confirmed).
+    public var hudHideInFullScreen = false
     /// Show the preset's name in the centre of the screen when it's switched by a shortcut, a controller or the
     /// menu bar menu (H-08).
     public var presetHint = true

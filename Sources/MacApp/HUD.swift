@@ -111,13 +111,15 @@ final class HUDController {
         window.alphaValue = 1
         window.orderFrontRegardless()
         hideWork?.cancel()
+        // Hides 1.5 s after the last change with a short fade; no fade with Reduce Motion (Q-11).
         let work = DispatchWorkItem { [weak self] in
-            NSAnimationContext.runAnimationGroup({ c in c.duration = 0.3; self?.window.animator().alphaValue = 0 }) {
+            guard !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else { self?.window.orderOut(nil); return }
+            NSAnimationContext.runAnimationGroup({ c in c.duration = 0.15; self?.window.animator().alphaValue = 0 }) {
                 MainActor.assumeIsolated { self?.window.orderOut(nil) }
             }
         }
         hideWork = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.4, execute: work)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5, execute: work)
     }
 
     static func frontAppIsFullScreen() -> Bool {

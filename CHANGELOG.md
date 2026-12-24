@@ -1,5 +1,11 @@
 # Changes
 
+## 0.2.1 (23 December 2026)
+
+- **On-screen level:** it now stays 1.5 s after the last change and fades out quickly; with Reduce Motion on it
+  disappears without fading. It also shows over full-screen apps by default (to change this, use Settings ›
+  Control › "Hide the HUD over full-screen apps").
+
 ## 0.2.0 (23 December 2026)
 
 - **Speakers:** 4.0 and 5.1 layouts with a role for each speaker, left/right test and swap, and a physical channel per
