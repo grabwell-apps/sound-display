@@ -40,9 +40,11 @@ struct DisplaysCard: View {
                     Text(m.name(d.uuid)).font(.system(size: 12.5 * state.ui.scale)).foregroundStyle(.secondary).lineLimit(1)
                     Spacer()
                     Text("Off").font(.caption2).foregroundStyle(.tertiary)
-                    Button("Turn On") {
-                        if !state.display.reconnect(d.uuid) { alertUser("\(m.name(d.uuid)) couldn't be switched back on. Unplugging and plugging it in again always works.") }
-                    }.controlSize(.small)
+                    if m.operations[d.uuid] == .reconnect {
+                        ProgressView().controlSize(.mini).help("Changing display connection…")
+                    } else {
+                        Button("Turn On") { state.display.reconnect(d.uuid) }.controlSize(.small)
+                    }
                 }
             }
         }
@@ -123,6 +125,92 @@ struct DisplayRow: View {
             for _ in 0..<abs(steps) { state.display.nudge(uuid, up: steps > 0, fine: fine) }
         })
         .contextMenu { DisplayMenu(display: display) }
+        DisplayRowStatus(uuid: uuid)
+    }
+}
+
+/// Under a display's row: a restore or operation in progress, or brightness above 100% waiting (Q-20, Q-21).
+struct DisplayRowStatus: View {
+    @EnvironmentObject var state: AppState
+    let uuid: String
+    var body: some View {
+        let m = state.display
+        if let lock = m.modeLock(uuid) {
+            HStack(spacing: 6) {
+                ProgressView().controlSize(.mini)
+                Text(lock).font(.caption).foregroundStyle(.secondary)
+                Spacer(minLength: 0)
+            }.padding(.leading, 28)
+        }
+        if let u = m.upscaleStatus[uuid] {
+            TimelineView(.periodic(from: .now, by: 1)) { t in
+                HStack(alignment: .top, spacing: 6) {
+                    Image(systemName: u == .timedOut ? "exclamationmark.triangle.fill" : "sun.max.trianglebadge.exclamationmark")
+                        .foregroundStyle(.orange)
+                    Text(u.text(now: t.date)).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 0)
+                }.padding(.leading, 28)
+            }
+        }
+    }
+}
+
+/// Top of the panel: displays that weren't put back as they were (F-15), records that can't be saved, and display
+/// operations that failed or timed out (Q-27).
+struct DisplayNotices: View {
+    @EnvironmentObject var state: AppState
+    @State private var expanded = false
+    var body: some View {
+        let m = state.display
+        if let summary = m.recoverySummary {
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 6) {
+                    Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+                    Text(summary).font(.callout)
+                    Spacer(minLength: 0)
+                    Button(expanded ? "Hide" : "View Recovery Issue") { expanded.toggle() }.controlSize(.small)
+                }
+                if expanded {
+                    ForEach(m.sortedIssues) { issue in
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(issue.name).font(.callout.weight(.semibold))
+                            ForEach(issue.problems.indices, id: \.self) { i in
+                                Text("• " + issue.problems[i].text).font(.caption).fixedSize(horizontal: false, vertical: true)
+                            }
+                            HStack {
+                                Button("Retry Display Restoration") { state.display.retryRestore(issue.uuid) }
+                                    .disabled(m.display(issue.uuid) == nil || m.restoring.contains(issue.uuid))
+                                    .help(m.display(issue.uuid) == nil ? "It isn't connected; it's tried again when it comes back." : "Put back its saved resolution, place, brightness and group.")
+                                Button("Keep Current Mode") { state.display.keepCurrent(issue.uuid) }
+                                    .help("Keep it as it is now and stop restoring it, also at the next reconnect.")
+                            }.controlSize(.small)
+                        }
+                        .padding(.top, 2)
+                    }
+                }
+            }
+            .padding(8)
+            .background(RoundedRectangle(cornerRadius: 8).fill(Color.orange.opacity(0.12)))
+            .padding(.bottom, 6)
+        }
+        if let r = m.recordsProblem {
+            HStack(alignment: .top, spacing: 6) {
+                Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+                Text(r).font(.callout).fixedSize(horizontal: false, vertical: true)
+                Spacer(minLength: 0)
+                if m.recordsBlocked {
+                    Button("Start Fresh") { state.display.startRecordsFresh() }.controlSize(.small)
+                        .help("Replace the saved display settings that can't be read with the displays' current ones.")
+                }
+            }
+            .padding(8)
+            .background(RoundedRectangle(cornerRadius: 8).fill(Color.orange.opacity(0.12)))
+            .padding(.bottom, 6)
+        }
+        if let msg = m.displayMessage {
+            NoticeBar(text: msg, tint: .accentColor) { state.display.dismissDisplayMessage() }
+                .padding(.bottom, 6)
+        }
     }
 }
 
@@ -132,7 +220,9 @@ struct DisplayMenu: View {
     var body: some View {
         let m = state.display
         let uuid = display.uuid
-        if !display.modes.isEmpty {
+        let lock = m.modeLock(uuid)
+        if let lock { Text(lock) }
+        if !display.modes.isEmpty && lock == nil {
             Menu("Resolution") {
                 ForEach(m.sizes(uuid)) { size in
                     let current = display.currentMode.map { $0.width == size.width && $0.height == size.height && $0.hiDPI == size.hiDPI } ?? false
@@ -153,7 +243,7 @@ struct DisplayMenu: View {
             }
         }
         if m.displays.count > 1 {
-            Button("Use as Main Display") { state.display.setMain(uuid) }.disabled(display.isMain)
+            Button("Use as Main Display") { state.display.setMain(uuid) }.disabled(display.isMain || lock != nil)
         }
         if display.maxUpscale > 1.01 {
             Toggle("Allow Brighter than 100%", isOn: Binding(get: { m.settings(uuid).upscale }, set: { on in
@@ -173,9 +263,7 @@ struct DisplayMenu: View {
         }
         if display.canDisconnect && !display.isMain {
             Divider()
-            Button("Turn Off Display") {
-                if !state.display.disconnect(uuid) { alertUser("\(m.name(uuid)) couldn't be switched off.") }
-            }
+            Button("Turn Off Display") { state.display.disconnect(uuid) }.disabled(lock != nil)
         }
     }
 }
@@ -211,6 +299,11 @@ struct DisplaysPage: View {
             if m.displays.contains(where: \.isBuiltIn) && m.displays.count > 1 {
                 Toggle("External displays follow the built-in display", isOn: Binding(get: { m.prefs.followBuiltIn }, set: { state.display.setFollowBuiltIn($0) }))
             }
+        }
+        SettingsGroup(title: "Adjustment method", footer: "For the brightness keys, the brightness shortcuts and MIDI brightness controls. Only displays selected in the panel are adjusted. Individually means the selected display under the pointer (or the main display when the pointer is on one that isn't selected). The All slider always moves them together.") {
+            Picker("Adjustment method", selection: $state.displayPrefs.adjustment) {
+                ForEach(BrightnessAdjustment.allCases, id: \.self) { Text($0.title).tag($0) }
+            }.pickerStyle(.radioGroup)
         }
         SettingsGroup(title: "Displays", footer: "Right-click a display in the panel for its resolution, refresh rate, main display and switching it off. A new resolution goes back after 15 seconds unless you keep it.") {
             ForEach(m.displays) { d in

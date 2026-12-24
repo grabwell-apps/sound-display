@@ -22,9 +22,28 @@ public final class CommandCenter {
     volume <0-100|+n|-n>                    the speaker group's volume
     mute [on|off|toggle]                    mute everything
     brightness [display <name>] <0-100|+n|-n>
-    preset <name|id>                        apply a preset
+    brightness method [together|individually]   what the brightness keys and controllers move
+    display <issues|retry <display>|keep <display>>   displays that weren't put back as they were
+    preset <name|id|next|previous>          apply a preset, or step through them in order
+    preset overwrite <name|id>              replace a preset's contents with the current settings
     output <toggle|only|mute|volume> <device> [value]
+    output role <device> <unassigned|fl|fr|c|ls|rs|sub>   speaker role in the layout
+    output swap <device> [on|off|toggle]    swap left and right on one speaker
+    output channels <device> <left> <right>|reset   physical channels (1-based)
+    output test <device>                    a quiet tone on its left, then right channel
+    output prepare <device> [on|off|toggle] keep it ready for effects (no gap; a little latency)
+    layout [stereo|4.0|5.1|swap|clear|test] speaker layout for stereo pairs and surround
+    alert [output <device|follow|system>] [volume <0-100|+n|-n>]   alert sounds
+    offline [forget <device>]               outputs that aren't connected
+    retry                                   try audio processing again after it stopped
+    correction search <text>                headphone corrections by brand, model or creator
+    correction apply <output> <preset id>   make a catalogue preset the output's correction
+    correction remove <output>              remove the output's headphone correction
+    effects list <output|app>               the effect chain, numbered
+    effects bypass-plugins <output|app> [on|off|toggle]   skip every Audio Unit (still editable)
+    effects restore <output|app> <number>   put an effect back to how it was when added
     input <select|volume|mute> <device> [value]
+    input <next|previous>                   step the microphone through the inputs
     app <volume|mute|boost|reset> <app> [value]
     media <play-pause|play|pause|next|previous|seek> [seconds]
     virtual <list|add WxH [hidpi]|remove <name>>   virtual displays
@@ -52,8 +71,15 @@ public final class CommandCenter {
         case "app": return app(rest, dry: req.dryRun)
         case "media": return media(rest, dry: req.dryRun)
         case "virtual": return virtual(rest, dry: req.dryRun)
+        case "display", "displays": return displayCommand(rest, dry: req.dryRun)
         case "shortcut": return shortcut(rest, dry: req.dryRun)
         case "midi": return midi(rest, dry: req.dryRun)
+        case "layout": return layout(rest, dry: req.dryRun)
+        case "alert", "alerts": return alert(rest, dry: req.dryRun)
+        case "offline": return offline(rest, dry: req.dryRun)
+        case "retry": return retry(dry: req.dryRun)
+        case "correction", "corrections": return correction(rest, dry: req.dryRun)
+        case "effects", "effect": return effectsCommand(rest, dry: req.dryRun)
         case "desk":
             return .fail(.unavailable, "The Agent Desk is now an app of its own, Grabwell Sidedesk (https://github.com/grabwell-apps/sidedesk), with its own `sidedesk` command and MCP server.")
         case "help", "--help", "-h": return CommandResult(.ok, Self.usage)
@@ -120,6 +146,14 @@ public final class CommandCenter {
             var o: [String: JSON] = ["id": .string(dev.uid), "name": .string(s.name(dev.uid)), "selected": .bool(s.isSelected(dev.uid)),
                                      "muted": .bool(s.isMuted(dev.uid)), "transport": .string(dev.transport.rawValue)]
             if let v = s.volume(dev.uid) { o["volume"] = .number(Double(Int((v * 100).rounded()))) }
+            let role = s.deviceSettings(dev.uid).speakerRole
+            if role != .full { o["role"] = .string(role.title); o["roleActive"] = .bool(s.effectiveRole(dev.uid) == role) }
+            if s.deviceSettings(dev.uid).swapChannels { o["swapped"] = .bool(true) }
+            return .object(o)
+        }
+        let offline: [JSON] = s.offlineOutputs.map { uid in
+            var o: [String: JSON] = ["id": .string(uid), "name": .string(s.name(uid)), "inGroup": .bool(s.settings.group.contains(uid))]
+            if let r = s.lastSampleRate(uid) { o["lastSampleRate"] = .number(r) }
             return .object(o)
         }
         let inputs: [JSON] = s.visibleInputs.map { dev in
@@ -134,9 +168,13 @@ public final class CommandCenter {
                      "route": a.settings.route.map { .string($0) } ?? .null])
         }
         let displays: [JSON] = d.displays.map { x in
-            .object(["id": .string(x.uuid), "name": .string(d.name(x.uuid)), "brightness": .number(Double(Int((d.level(x.uuid) * 100).rounded()))),
-                     "selected": .bool(d.isInGroup(x.uuid)), "main": .bool(x.isMain), "control": .string(x.control.rawValue),
-                     "mode": x.currentMode.map { .string("\($0.sizeLabel) \($0.rateLabel)") } ?? .null])
+            var o: [String: JSON] = ["id": .string(x.uuid), "name": .string(d.name(x.uuid)), "brightness": .number(Double(Int((d.level(x.uuid) * 100).rounded()))),
+                                     "selected": .bool(d.isInGroup(x.uuid)), "main": .bool(x.isMain), "control": .string(x.control.rawValue),
+                                     "mode": x.currentMode.map { .string("\($0.sizeLabel) \($0.rateLabel)") } ?? .null]
+            if d.restoring.contains(x.uuid) { o["restoring"] = .bool(true) }
+            if let op = d.operations[x.uuid] { o["operation"] = .string(op.rawValue) }
+            if let u = d.upscaleStatus[x.uuid] { o["upscaling"] = .string(u.text(now: Date())) }
+            return .object(o)
         }
         let presets: [JSON] = state.presets.presets.map { p in
             .object(["id": .string(p.id.uuidString), "name": .string(p.name), "emoji": .string(p.emoji),
@@ -145,8 +183,15 @@ public final class CommandCenter {
         var o: [String: JSON] = [
             "volume": .number(Double(Int((s.masterVolume * 100).rounded()))), "muted": .bool(s.masterMuted),
             "mode": .string(s.mode.rawValue), "outputs": .array(outputs), "inputs": .array(inputs), "apps": .array(apps),
-            "displays": .array(displays), "presets": .array(presets),
+            "displays": .array(displays), "presets": .array(presets), "offlineOutputs": .array(offline),
+            "layout": .string(s.settings.layout.rawValue), "brightnessMethod": .string(d.prefs.adjustment.rawValue),
         ]
+        if !d.recoveryIssues.isEmpty {
+            o["displayRecovery"] = .object(["summary": .string(d.recoverySummary ?? ""), "issues": .array(d.sortedIssues.map(issueJSON))])
+        }
+        if let r = d.recordsProblem { o["displayRecords"] = .string(r) }
+        if let f = s.fallback { o["processing"] = .object(["stopped": .bool(true), "message": .string(f.text(s)), "waitingForSupportedAudio": .bool(true)]) }
+        if let n = s.alignmentNote { o["alignmentNote"] = .string(n) }
         if let np = state.playback.nowPlaying {
             o["nowPlaying"] = .object(["player": .string(np.player.title), "title": .string(np.title), "artist": .string(np.artist),
                                        "playing": .bool(np.isPlaying), "position": .number(np.position.rounded()), "duration": .number(np.duration.rounded())])
@@ -161,6 +206,11 @@ public final class CommandCenter {
         for dev in s.visibleOutputs {
             lines.append("  \(s.isSelected(dev.uid) ? "●" : "○") \(s.name(dev.uid))\(s.volume(dev.uid).map { "  \(pct(Double($0)))" } ?? "")\(s.isMuted(dev.uid) ? " muted" : "")   [\(dev.uid)]")
         }
+        for uid in s.offlineOutputs {
+            lines.append("  ○ \(s.name(uid)) (Offline output\(s.lastSampleRate(uid).map { String(format: ", last %g kHz", $0 / 1000) } ?? ""))   [\(uid)]")
+        }
+        if let f = s.fallback { lines.append("⚠︎ \(f.text(s)) Waiting for supported audio. Run `retry` to try again.") }
+        if let n = s.alignmentNote { lines.append(n) }
         if let i = s.defaultInput { lines.append("Microphone: \(s.name(i))\(s.inputMuted(i) ? " (muted)" : "")") }
         if !s.apps.isEmpty {
             lines.append("Apps:")
@@ -168,7 +218,13 @@ public final class CommandCenter {
         }
         if !d.displays.isEmpty {
             lines.append("Displays:")
-            for x in d.displays { lines.append("  \(d.isInGroup(x.uuid) ? "●" : "○") \(d.name(x.uuid))  \(pct(d.level(x.uuid)))   [\(x.uuid)]") }
+            for x in d.displays {
+                lines.append("  \(d.isInGroup(x.uuid) ? "●" : "○") \(d.name(x.uuid))  \(pct(d.level(x.uuid)))   [\(x.uuid)]")
+                if let u = d.upscaleStatus[x.uuid] { lines.append("    \(u.text(now: Date()))") }
+            }
+            if d.prefs.adjustment == .individually { lines.append("  Keys adjust one display at a time (the one under the pointer).") }
+            if let r = d.recoverySummary { lines.append("⚠︎ \(r). Run `display issues`.") }
+            if let r = d.recordsProblem { lines.append("⚠︎ \(r)") }
         }
         if !state.presets.presets.isEmpty {
             lines.append("Presets:")
@@ -256,15 +312,29 @@ public final class CommandCenter {
                 if dry { return plan("set \(n) to \(pct(v)).", ["id": .string(dev.uid), "volume": .number((v * 100).rounded())]) }
                 s.setVolume(dev.uid, Float(v)); onChange?("volume")
                 return CommandResult(.ok, "\(n) \(pct(v))", .object(["id": .string(dev.uid), "volume": .number((v * 100).rounded())]))
-            default: return .fail(.invalidArguments, "output <toggle|only|mute|volume> <device> [value]")
+            case "role", "swap", "channels", "channel", "test":
+                return outputChannels(action, dev, Array(a.dropFirst(2)), dry: dry)
+            case "prepare":
+                return outputPrepare(dev, Array(a.dropFirst(2)), dry: dry)
+            default: return .fail(.invalidArguments, "output <toggle|only|mute|volume|role|swap|channels|test|prepare> <device> [value]")
             }
         }
     }
 
     func input(_ a: [String], dry: Bool) -> CommandResult {
         let s = state.sound
-        guard a.count >= 1 else { return .fail(.invalidArguments, "input <select|volume|mute> [device] [value]") }
+        guard a.count >= 1 else { return .fail(.invalidArguments, "input <select|volume|mute|next|previous> [device] [value]") }
         let action = a[0].lowercased()
+        if action == "next" || action == "previous" || action == "prev" {
+            let forward = action == "next"
+            if dry {
+                guard let uid = s.peekStepInput(forward: forward) else { return .fail(.unavailable, "No microphone to switch to.") }
+                return plan("use \(s.name(uid)) as the microphone.", ["id": .string(uid)])
+            }
+            guard let uid = s.stepInput(forward: forward) else { return .fail(.unavailable, "No microphone to switch to.") }
+            onChange?("input")
+            return CommandResult(.ok, "Microphone: \(s.name(uid))", .object(["id": .string(uid)]))
+        }
         let key = a.count > 1 ? a[1] : (s.defaultInput ?? "")
         // `input mute` with no device means the current microphone.
         let target: Target<AudioDevice> = (action == "mute" && a.count == 1) || (action == "volume" && a.count == 2 && level(a[1]) != nil)
@@ -346,6 +416,7 @@ public final class CommandCenter {
         let d = state.display
         var a = a
         var target: DisplayInfo?
+        if a.first?.lowercased() == "method" { return brightnessMethod(Array(a.dropFirst()), dry: dry) }
         if a.first?.lowercased() == "display" {
             guard a.count >= 3 else { return .fail(.invalidArguments, "brightness display <name> <0-100|+n|-n>") }
             switch find(a[1], in: d.displays, id: \.uuid, name: { d.name($0.uuid) }) {
@@ -375,8 +446,26 @@ public final class CommandCenter {
     // MARK: Presets and media
 
     func preset(_ a: [String], dry: Bool) -> CommandResult {
-        guard let key = a.first else { return .fail(.invalidArguments, "preset <name|id>") }
+        guard let key = a.first else { return .fail(.invalidArguments, "preset <name|id|next|previous> or preset overwrite <name|id>") }
         let pm = state.presets
+        let exact = pm.presets.contains { $0.name.caseInsensitiveCompare(key) == .orderedSame }
+        let word = key.lowercased()
+        // A preset that is really called "next" (or "overwrite") still wins.
+        if !exact && (word == "next" || word == "previous" || word == "prev") {
+            guard let p = pm.stepTarget(forward: word == "next") else { return .fail(.unavailable, "No preset can be applied: none saved, or none of their speakers or displays are connected.") }
+            return preset([p.id.uuidString], dry: dry)
+        }
+        if !exact && word == "overwrite" {
+            guard a.count > 1 else { return .fail(.invalidArguments, "preset overwrite <name|id>") }
+            switch find(a[1], in: pm.presets, id: { $0.id.uuidString }, name: \.name) {
+            case .none: return notFound("preset", a[1])
+            case .many(let ids): return ambiguous("preset", a[1], ids)
+            case .one(let p):
+                if dry { return plan("replace \(p.name)'s contents with the current settings.", ["id": .string(p.id.uuidString)]) }
+                pm.overwrite(p.id)
+                return CommandResult(.ok, "\(p.name) now holds the current settings", .object(["id": .string(p.id.uuidString), "name": .string(p.name)]))
+            }
+        }
         switch find(key, in: pm.presets, id: { $0.id.uuidString }, name: \.name) {
         case .none: return notFound("preset", key)
         case .many(let ids): return ambiguous("preset", key, ids)

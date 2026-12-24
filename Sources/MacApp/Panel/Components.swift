@@ -33,6 +33,8 @@ struct LevelSlider: View {
     var muted = false
     var hovering = false
     var label: String
+    /// Double-click puts the slider back to its default (e.g. 0 dB in Input Mix, E-06).
+    var onReset: (() -> Void)? = nil
     var onChange: (Double) -> Void
     @State private var dragging = false
 
@@ -66,6 +68,7 @@ struct LevelSlider: View {
                 let f = min(max(0, d.location.x / w), 1)
                 onChange(range.lowerBound + f * (range.upperBound - range.lowerBound))
             }.onEnded { _ in dragging = false })
+            .simultaneousGesture(TapGesture(count: 2).onEnded { if !locked { onReset?() } })
         }
         .frame(height: 16)
         .accessibilityElement()

@@ -30,6 +30,21 @@ public struct VirtualDisplaySpec: Codable, Equatable, Sendable, Identifiable {
     }
 }
 
+/// What the brightness keys, brightness shortcuts and MIDI brightness controls move (F-14).
+public enum BrightnessAdjustment: String, Codable, CaseIterable, Sendable {
+    /// Every selected display by the same amount (the brightness group).
+    case together
+    /// One selected display: the one under the pointer (else the main display, else the first in the panel).
+    case individually
+
+    public var title: String {
+        switch self {
+        case .together: return "Adjust brightness together"
+        case .individually: return "Adjust brightness individually"
+        }
+    }
+}
+
 public struct DisplayPrefs: Codable, Equatable, Sendable {
     public var enabled = true
     public var displays: [String: DisplaySettings] = [:]
@@ -41,6 +56,8 @@ public struct DisplayPrefs: Codable, Equatable, Sendable {
     public var step = 0.0625
     public var virtuals: [VirtualDisplaySpec] = []
     public var order: [String] = []
+    /// F-14: together (default) or individually.
+    public var adjustment = BrightnessAdjustment.together
     public init() {}
 }
 
@@ -60,6 +77,7 @@ extension DisplayPrefs {
         enabled = c(.enabled, enabled); displays = c(.displays, displays); group = c(.group, group)
         followBuiltIn = c(.followBuiltIn, followBuiltIn); extraDim = c(.extraDim, extraDim); technique = c(.technique, technique)
         step = c(.step, step); virtuals = c(.virtuals, virtuals); order = c(.order, order)
+        adjustment = c(.adjustment, adjustment)
     }
 }
 
@@ -68,12 +86,34 @@ extension DisplayPrefs {
 public final class DisplayModel: ObservableObject {
     public let system: DisplaySystem
     private let store: SettingsStore<DisplayPrefs>
-    @Published public private(set) var displays: [DisplayInfo] = []
+    @Published public internal(set) var displays: [DisplayInfo] = []
     @Published public private(set) var disconnected: [DisplayInfo] = []
     @Published public var prefs: DisplayPrefs { didSet { if prefs != oldValue { store.save(prefs) } } }
     /// A mode change waiting for Keep; it goes back by itself at `deadline`.
-    @Published public private(set) var pendingMode: PendingMode?
-    private var revertTimer: Timer?
+    @Published public internal(set) var pendingMode: PendingMode?
+    /// Displays with something that couldn't be put back (F-15), by uuid.
+    @Published public internal(set) var recoveryIssues: [String: RecoveryIssue] = [:]
+    /// Displays being put back from their records right now: their mode controls are locked.
+    @Published public internal(set) var restoring: Set<String> = []
+    /// Display operations waiting to show (Q-27), by uuid.
+    @Published public internal(set) var operations: [String: DisplayOperationKind] = [:]
+    /// Brightness above 100% waiting or unavailable (Q-20, Q-21), by uuid.
+    @Published public internal(set) var upscaleStatus: [String: UpscaleStatus] = [:]
+    /// Saved recovery records can't be read or written.
+    @Published public internal(set) var recordsProblem: String?
+    /// The last display operation that failed or timed out, for the panel.
+    @Published public var displayMessage: String?
+    /// The display under the pointer (set by the app; F-14 "individually").
+    public var pointerDisplay: () -> CGDirectDisplayID? = { nil }
+    let scheduler: DisplayScheduler
+    let records: DisplayRecordStore
+    var ops: [String: PendingDisplayOp] = [:]
+    var restoreJobs: [String: RestoreJob] = [:]
+    var upscaleRetry: [String: ScheduledWork] = [:]
+    var inSystemCall = 0
+    private var lastPresent: Set<String> = []
+    private var lastControl: [String: BrightnessControl] = [:]
+    private var revertWork: ScheduledWork?
     private var followTimer: Timer?
     private var lastBuiltIn: Double?
     private var virtualIDs: [UUID: CGDirectDisplayID] = [:]
@@ -90,9 +130,11 @@ public final class DisplayModel: ObservableObject {
     public static let hardwareFloor = 0.15
     public static let revertSeconds: TimeInterval = 15
 
-    public init(system: DisplaySystem, defaults: UserDefaults = .standard) {
+    public init(system: DisplaySystem, defaults: UserDefaults = .standard, scheduler: DisplayScheduler = .timers) {
         self.system = system
+        self.scheduler = scheduler
         store = SettingsStore(defaults: defaults, key: "Displays")
+        records = DisplayRecordStore(defaults: defaults)
         prefs = store.load(DisplayPrefs())
         system.onChange = { [weak self] in self?.refresh() }
         for v in prefs.virtuals { if let id = system.createVirtualDisplay(name: v.name, width: v.width, height: v.height, refreshRate: v.refreshRate, hiDPI: v.hiDPI) { virtualIDs[v.id] = id } }
@@ -101,6 +143,11 @@ public final class DisplayModel: ObservableObject {
     }
 
     public func shutdown() {
+        // Records first: displays turned off by the app come back at the next launch with their settings.
+        for d in displays where isSteady(d.uuid) { snapshotRecord(d.uuid) }
+        revertWork?.cancel()
+        for (_, w) in upscaleRetry { w.cancel() }
+        for (_, op) in ops { op.timer?.cancel() }
         system.restoreAll()
         for (_, id) in virtualIDs { system.destroyVirtualDisplay(id) }
         for id in extraVirtuals { system.destroyVirtualDisplay(id) }
@@ -131,6 +178,7 @@ public final class DisplayModel: ObservableObject {
         } else if display(uuid) != nil {
             prefs.group.append(uuid)
         }
+        if isSteady(uuid) { snapshotRecord(uuid) }
     }
 
     public func move(_ uuid: String, up: Bool) {
@@ -178,12 +226,16 @@ public final class DisplayModel: ObservableObject {
         return (0, max(0, level / floor), 1)
     }
 
-    private func apply(_ d: DisplayInfo, _ v: Double) {
-        guard prefs.enabled else { return }
+    /// Returns false when hardware brightness was refused.
+    @discardableResult
+    func apply(_ d: DisplayInfo, _ v: Double) -> Bool {
+        guard prefs.enabled else { return true }
         let p = Self.split(level: v, control: d.control, extraDim: prefs.extraDim, maxUpscale: d.maxUpscale)
-        if let h = p.hardware { system.setBrightness(d.id, h) }
+        var ok = true
+        if let h = p.hardware { ok = system.setBrightness(d.id, h) }
         system.setDim(d.id, p.dim)
-        system.setUpscale(d.id, p.upscale, technique: prefs.technique)
+        applyUpscale(d, factor: p.upscale, level: v)
+        return ok
     }
 
     /// The group's brightness: the average of its members.
@@ -212,6 +264,36 @@ public final class DisplayModel: ObservableObject {
     public func nudge(_ uuid: String, up: Bool, fine: Bool = false) {
         let s = step(uuid) / (fine ? 4 : 1)
         setLevel(uuid, min(1, level(uuid) + (up ? s : -s)))
+    }
+
+    // MARK: Keys and controllers (F-14)
+
+    /// What the brightness keys, the brightness shortcuts and MIDI "brightness" controls move. Together: every
+    /// selected display that can be adjusted. Individually: one of them: the one under the pointer, else the main
+    /// display, else the first in the panel's order. Displays left out of the group are never moved.
+    public var keyTargets: [String] {
+        let usable = activeGroup.filter { display($0).map { $0.control != BrightnessControl.none } ?? false }
+        guard prefs.adjustment == .individually, !usable.isEmpty else { return usable }
+        if let id = pointerDisplay(), let d = displays.first(where: { $0.id == id }), usable.contains(d.uuid) { return [d.uuid] }
+        if let main = displays.first(where: \.isMain), usable.contains(main.uuid) { return [main.uuid] }
+        return [visible.map(\.uuid).first(where: usable.contains) ?? usable[0]]
+    }
+
+    /// The level the keys start from: the group's average, or the one display's (never above 100%).
+    public var keysLevel: Double {
+        guard prefs.adjustment == .individually, let t = keyTargets.first else { return groupLevel }
+        return min(1, level(t))
+    }
+
+    public func nudgeKeys(up: Bool, fine: Bool = false) {
+        guard prefs.adjustment == .individually else { nudgeGroup(up: up, fine: fine); return }
+        if let t = keyTargets.first { nudge(t, up: up, fine: fine) }
+    }
+
+    /// An absolute level from a controller (MIDI): capped at 100%, like the keys.
+    public func setKeysLevel(_ value: Double) {
+        guard prefs.adjustment == .individually else { setGroupLevel(value); return }
+        if let t = keyTargets.first { setLevel(t, max(0, min(1, value))) }
     }
 
     // MARK: Following the built-in display
@@ -252,27 +334,65 @@ public final class DisplayModel: ObservableObject {
 
     // MARK: Modes, main display, on and off
 
-    /// Changes resolution / refresh rate. The old mode comes back after 15 seconds unless the user keeps it.
+    /// Changes resolution / refresh rate. The old mode comes back after 15 seconds unless the user keeps it. The
+    /// old mode is saved first (F-15), so it also comes back if the display drops out or the app quits meanwhile; a
+    /// mode that hasn't shown within 10 s times out and goes back at once (Q-27).
     public func setMode(_ uuid: String, _ mode: DisplayMode) {
         guard let d = display(uuid), let previous = d.currentMode, previous != mode else { return }
-        guard system.setMode(d.id, mode) else { return }
-        pendingMode = PendingMode(uuid: uuid, previous: previous, deadline: Date().addingTimeInterval(Self.revertSeconds))
-        revertTimer?.invalidate()
-        revertTimer = Timer.scheduledTimer(withTimeInterval: Self.revertSeconds, repeats: false) { [weak self] _ in
-            MainActor.assumeIsolated { self?.revertMode() }
+        if let why = modeLock(uuid) { displayMessage = why; return }
+        if let p = pendingMode {
+            displayMessage = "Keep or go back on the new mode of “\(name(p.uuid))” first."
+            return
         }
+        snapshotRecord(uuid, pending: true, skipNext: false)
+        let want = DisplayRecord.Mode(mode)
+        let start = runOp(.mode, uuid, check: { [weak self] in self?.display(uuid)?.currentMode.map(want.matches) ?? false },
+                          call: { system.setMode(d.id, mode) }) { [weak self] timedOut in
+            guard let self else { return }
+            if timedOut {
+                self.displayMessage = "The display operation timed out: “\(self.name(uuid))” didn't switch to \(want.label), so it's going back."
+                if self.pendingMode?.uuid == uuid { self.revertMode() } else { self.addIssue(uuid, .timedOut("\(want.label) didn't take effect")) }
+            } else if self.pendingMode?.uuid != uuid {
+                self.snapshotRecord(uuid, pending: false)   // kept before it showed
+            }
+        }
+        if start == .refused {
+            setRestorePending(uuid, false)
+            displayMessage = "“\(name(uuid))” didn't accept \(want.label)."
+            return
+        }
+        pendingMode = PendingMode(uuid: uuid, previous: previous, deadline: scheduler.now().addingTimeInterval(Self.revertSeconds))
+        revertWork?.cancel()
+        revertWork = scheduler.after(Self.revertSeconds) { [weak self] in self?.revertMode() }
     }
 
     public func keepMode() {
-        revertTimer?.invalidate(); revertTimer = nil
-        pendingMode = nil
-    }
-
-    public func revertMode() {
-        revertTimer?.invalidate(); revertTimer = nil
+        revertWork?.cancel(); revertWork = nil
         guard let p = pendingMode else { return }
         pendingMode = nil
-        if let d = display(p.uuid) { system.setMode(d.id, p.previous) }
+        if ops[p.uuid] == nil { snapshotRecord(p.uuid, pending: false) }
+    }
+
+    /// Goes back to the mode before the trial. If that fails, the display gets a recovery issue (F-15).
+    public func revertMode() {
+        revertWork?.cancel(); revertWork = nil
+        guard let p = pendingMode else { return }
+        pendingMode = nil
+        if let op = ops.removeValue(forKey: p.uuid) { op.timer?.cancel(); publishOps() }
+        // Gone meanwhile: its record still says to restore, so it gets the old mode back when it returns.
+        guard let d = display(p.uuid) else { return }
+        let uuid = p.uuid
+        let want = DisplayRecord.Mode(p.previous)
+        if let c = d.currentMode, want.matches(c) { snapshotRecord(uuid, pending: false); return }
+        let start = runOp(.mode, uuid, check: { [weak self] in self?.display(uuid)?.currentMode.map(want.matches) ?? false },
+                          call: { system.setMode(d.id, p.previous) }) { [weak self] timedOut in
+            if timedOut { self?.addIssue(uuid, .timedOut("going back to \(want.label)")) } else { self?.snapshotRecord(uuid, pending: false) }
+        }
+        switch start {
+        case .refused: addIssue(uuid, .mode(want.label))
+        case .done: snapshotRecord(uuid, pending: false)
+        case .waiting: break
+        }
     }
 
     /// Modes grouped for the menus: sizes (best refresh first), and rates for the current size.
@@ -298,15 +418,47 @@ public final class DisplayModel: ObservableObject {
 
     @discardableResult public func setMain(_ uuid: String) -> Bool {
         guard let d = display(uuid) else { return false }
+        if let why = modeLock(uuid) { displayMessage = why; return false }
         return system.setMain(d.id)
     }
 
+    /// Turns a display off without unplugging it (F-10). Its settings are saved first, to be put back when it
+    /// returns (F-15); if they can't be saved it stays on. Times out after 10 s (Q-27).
     @discardableResult public func disconnect(_ uuid: String) -> Bool {
         guard let d = display(uuid), d.canDisconnect, !d.isMain, displays.count > 1 else { return false }
-        return system.disconnect(d.id)
+        let n = name(uuid)
+        if let why = modeLock(uuid) { displayMessage = why; return false }
+        guard snapshotRecord(uuid, pending: true, skipNext: false) else {
+            displayMessage = "“\(n)” wasn't turned off: its settings couldn't be saved for bringing it back."
+            return false
+        }
+        let start = runOp(.disconnect, uuid, check: { [weak self] in self?.display(uuid) == nil }, call: { system.disconnect(d.id) }) { [weak self] timedOut in
+            guard timedOut, let self else { return }
+            self.displayMessage = "The display operation timed out: “\(n)” is still on."
+            self.setRestorePending(uuid, false)
+        }
+        if start == .refused {
+            setRestorePending(uuid, false)
+            displayMessage = "“\(n)” could not be turned off."
+            return false
+        }
+        return true
     }
 
-    @discardableResult public func reconnect(_ uuid: String) -> Bool { system.reconnect(uuid: uuid) }
+    /// Turns it back on; its settings are put back when it shows (F-15). Times out after 15 s (Q-27).
+    @discardableResult public func reconnect(_ uuid: String) -> Bool {
+        let n = name(uuid)
+        if ops[uuid] != nil { displayMessage = "Changing display connection…"; return false }
+        let start = runOp(.reconnect, uuid, check: { [weak self] in self?.display(uuid) != nil }, call: { system.reconnect(uuid: uuid) }) { [weak self] timedOut in
+            guard timedOut else { return }
+            self?.displayMessage = "The display operation timed out: “\(n)” hasn't come back on. Unplugging it and plugging it in again always works."
+        }
+        if start == .refused {
+            displayMessage = "“\(n)” could not be turned back on. Unplugging it and plugging it in again always works."
+            return false
+        }
+        return true
+    }
 
     // MARK: Virtual displays
 
@@ -351,17 +503,27 @@ public final class DisplayModel: ObservableObject {
     }
 
     /// True when the brightness keys have something to change.
-    public var keysCanAdjust: Bool { prefs.enabled && activeGroup.contains { display($0)?.control != BrightnessControl.none } }
+    public var keysCanAdjust: Bool { prefs.enabled && !keyTargets.isEmpty }
 
     // MARK: Following changes
 
     func refresh(initial: Bool = false) {
         displays = system.displays()
         disconnected = system.disconnectedDisplays()
+        let present = Set(displays.map(\.uuid))
+        let appeared = initial ? [] : present.subtracting(lastPresent).sorted()
+        let dueAtLaunch = initial ? present.filter { records.records[$0]?.restorePending == true || records.records[$0]?.skipNextRestore == true }.sorted() : []
+        lastPresent = present
         if activeGroup.isEmpty {
             prefs.group = displays.filter { $0.control != .none }.map(\.uuid)
         }
         for d in displays {
+            let controlChanged = lastControl[d.uuid].map { $0 != d.control } ?? false
+            lastControl[d.uuid] = d.control
+            // Coming back: its restore puts the brightness back (F-15).
+            if appeared.contains(d.uuid) || dueAtLaunch.contains(d.uuid) || restoreJobs[d.uuid] != nil { continue }
+            // It just gained (or lost) hardware control, e.g. DDC answered after a reconnect: apply the saved level.
+            if controlChanged, let saved = settings(d.uuid).level { apply(d, saved); continue }
             // Hardware brightness wins over a remembered level when they disagree (someone used the keys elsewhere).
             let saved = settings(d.uuid).level
             if let hw = system.brightness(d.id), d.control == .native || d.control == .ddc {
@@ -374,7 +536,10 @@ public final class DisplayModel: ObservableObject {
             let v = level(d.uuid)
             if v < Self.hardwareFloor || v > 1 || d.control == .software { apply(d, v) }
         }
-        if let p = pendingMode, display(p.uuid) == nil { keepMode() }
-        _ = initial
+        // A display that dropped out during a mode trial gets its old mode back when it returns (its record says so).
+        if let p = pendingMode, display(p.uuid) == nil { revertWork?.cancel(); revertWork = nil; pendingMode = nil }
+        if inSystemCall == 0 { resolveOperations() }
+        for uuid in appeared + dueAtLaunch { handleReturn(uuid) }
+        snapshotSteadyDisplays()
     }
 }

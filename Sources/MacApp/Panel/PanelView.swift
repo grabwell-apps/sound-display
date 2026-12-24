@@ -20,10 +20,17 @@ struct PanelView: View {
                     .padding(.horizontal, 10).padding(.bottom, 6)
                     .task(id: n) { try? await Task.sleep(nanoseconds: 4_000_000_000); if state.sound.notice == n { state.sound.notice = nil } }
             }
-            if let p = state.sound.problem {
+            if let f = state.sound.fallback {
+                FallbackBar(text: f.text(state.sound)) { state.sound.retryProcessing() }
+                    .padding(.horizontal, 10).padding(.bottom, 6)
+            } else if let p = state.sound.problem {
                 NoticeBar(text: p, tint: .orange) { state.sound.applyRouting() }
                     .padding(.horizontal, 10).padding(.bottom, 6)
             }
+            DisplayNotices()
+                .padding(.horizontal, 10)
+            AppNotices(openSettings: openSettings)
+                .padding(.horizontal, 10).padding(.bottom, 6)
             ScrollView {
                 VStack(spacing: 8) {
                     ForEach(state.ui.cards(for: state.ui.tab)) { card in
@@ -117,6 +124,28 @@ struct NoticeBar: View {
         }
         .padding(8)
         .background(RoundedRectangle(cornerRadius: 8).fill(tint.opacity(0.12)))
+    }
+}
+
+/// Audio processing went back to normal playback (B-24).
+struct FallbackBar: View {
+    var text: String
+    var retry: () -> Void
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(alignment: .top, spacing: 6) {
+                Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+                Text(text).font(.callout).fixedSize(horizontal: false, vertical: true)
+            }
+            HStack {
+                ProgressView().controlSize(.mini)
+                Text("Waiting for supported audio").font(.caption).foregroundStyle(.secondary)
+                Spacer()
+                Button("Retry", action: retry).controlSize(.small)
+            }
+        }
+        .padding(8)
+        .background(RoundedRectangle(cornerRadius: 8).fill(Color.orange.opacity(0.12)))
     }
 }
 

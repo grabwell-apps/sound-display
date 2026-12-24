@@ -18,7 +18,8 @@ enum Snapshots {
         ]), defaults: defaults, permission: { .granted }, ownBundleID: "snapshot")
         sound.toggle("BT-Speaker")
         sound.setAppVolume("com.apple.Music", 0.7)
-        sound.edit("BT-Speaker") { $0.role = 2 }
+        sound.setRole("BuiltInSpeakers", .frontLeft)
+        sound.setRole("BT-Speaker", .frontRight)
         let display = DisplayModel(system: FakeDisplaySystem(), defaults: defaults)
         display.edit("BUILTIN") { $0.upscale = true }
         display.setLevel("DELL", 0.1)

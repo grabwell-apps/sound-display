@@ -6,7 +6,7 @@ import CAudioRender
 /// The real processing engine: captures apps' sound with process taps (macOS 14.4+), mixes it in `gsd_render.c`,
 /// and plays it through a private group device made of the chosen speakers. Apps' own sound is silenced only while
 /// the engine reads it, so if the app quits or crashes the Mac's normal sound comes straight back.
-public final class TapEngine: SoundEngine {
+public final class TapEngine: SoundEngine, AudioUnitHost {
     public private(set) var isRunning = false
     public private(set) var problem: String?
 
@@ -18,6 +18,8 @@ public final class TapEngine: SoundEngine {
     private var sourceIndex: [String: Int] = [:]
     private var outputIndex: [String: Int] = [:]
     private var units: [String: AudioUnit] = [:]
+    /// Each plug-in's state right after it was created, before the saved state was applied (its defaults, D-11).
+    private var defaultStates: [String: Data] = [:]
     private let queue = DispatchQueue(label: "sound-engine", qos: .userInteractive)
     private let aggregateUID = ourDevicePrefix + "engine"
 
@@ -160,8 +162,10 @@ public final class TapEngine: SoundEngine {
                 return gsd_place(buffer: Int32(streamBase), offset: 0, stride: Int32(max(1, streams.first?.channels ?? 1)))
             }
             let total = streams.reduce(0) { $0 + $1.channels }
-            let lc = stereo.count == 2 ? Int(stereo[0]) : 1
-            let rc = stereo.count == 2 ? Int(stereo[1]) : min(2, max(1, total))
+            // The user's physical channel choice (B-23) wins over the device's own stereo pair.
+            let valid: (Int?) -> Int? = { c in c.flatMap { (1...max(1, total)).contains($0) ? $0 : nil } }
+            let lc = valid(o.leftChannel) ?? (stereo.count == 2 ? Int(stereo[0]) : 1)
+            let rc = valid(o.rightChannel) ?? (stereo.count == 2 ? Int(stereo[1]) : min(2, max(1, total)))
             let p = outputPtr(e, i)
             p.pointee.left = place(lc)
             p.pointee.right = place(rc)
@@ -172,10 +176,12 @@ public final class TapEngine: SoundEngine {
             streamBase += streams.count
         }
         e.pointee.outputCount = Int32(outs.count)
+        e.pointee.inputsNeeded = Int32(max(inputStreams.count, tapUIDs.count))
+        lastRenders = 0; lastStarved = 0; quietChecks = 0
 
         // Plug-ins, created before the sound starts.
         for chain in plan.sources.map(\.effects) + outs.map(\.effects) {
-            for slot in chain.slots { if case .unit(let ref) = slot.effect { units[slot.id.uuidString] = makeUnit(ref, rate: rate) } }
+            for slot in chain.slots { if case .unit(let ref) = slot.effect { units[slot.id.uuidString] = makeUnit(ref, rate: rate, key: slot.id.uuidString) } }
         }
 
         var proc: AudioDeviceIOProcID?
@@ -203,7 +209,7 @@ public final class TapEngine: SoundEngine {
         }
     }
 
-    private func makeUnit(_ ref: UnitRef, rate: Double) -> AudioUnit? {
+    private func makeUnit(_ ref: UnitRef, rate: Double, key: String) -> AudioUnit? {
         var d = AudioComponentDescription(componentType: ref.type, componentSubType: ref.subtype,
                                           componentManufacturer: ref.manufacturer, componentFlags: 0, componentFlagsMask: 0)
         guard let comp = AudioComponentFindNext(nil, &d) else { return nil }
@@ -218,13 +224,144 @@ public final class TapEngine: SoundEngine {
         AudioUnitSetProperty(unit, kAudioUnitProperty_StreamFormat, kAudioUnitScope_Output, 0, &fmt, size)
         var maxFrames = UInt32(GSD_MAX_FRAMES)
         AudioUnitSetProperty(unit, kAudioUnitProperty_MaximumFramesPerSlice, kAudioUnitScope_Global, 0, &maxFrames, 4)
-        if let data = ref.state, var plist = try? PropertyListSerialization.propertyList(from: data, format: nil) as CFPropertyList? {
-            _ = withUnsafeMutablePointer(to: &plist) {
-                AudioUnitSetProperty(unit, kAudioUnitProperty_ClassInfo, kAudioUnitScope_Global, 0, $0, UInt32(MemoryLayout<CFPropertyList>.size))
+        if let d = Self.classInfo(unit) { defaultStates[key] = d }
+        if let data = ref.state { _ = Self.setClassInfo(unit, data) }
+        guard AudioUnitInitialize(unit) == noErr else { AudioComponentInstanceDispose(unit); defaultStates[key] = nil; return nil }
+        return unit
+    }
+
+    static func classInfo(_ unit: AudioUnit) -> Data? {
+        var plist: Unmanaged<CFPropertyList>?
+        var size = UInt32(MemoryLayout<CFPropertyList>.size)
+        guard AudioUnitGetProperty(unit, kAudioUnitProperty_ClassInfo, kAudioUnitScope_Global, 0, &plist, &size) == noErr,
+              let value = plist?.takeRetainedValue() else { return nil }
+        return try? PropertyListSerialization.data(fromPropertyList: value, format: .binary, options: 0)
+    }
+
+    static func setClassInfo(_ unit: AudioUnit, _ data: Data) -> Bool {
+        guard var plist = try? PropertyListSerialization.propertyList(from: data, format: nil) as CFPropertyList? else { return false }
+        let st = withUnsafeMutablePointer(to: &plist) {
+            AudioUnitSetProperty(unit, kAudioUnitProperty_ClassInfo, kAudioUnitScope_Global, 0, $0, UInt32(MemoryLayout<CFPropertyList>.size))
+        }
+        if st == noErr { notifyAllParametersChanged(unit) }
+        return st == noErr
+    }
+
+    /// Tells the plug-in's own window that every parameter may have changed (after a preset or state change).
+    static func notifyAllParametersChanged(_ unit: AudioUnit) {
+        var change = AudioUnitParameter(mAudioUnit: unit, mParameterID: kAUParameterListener_AnyParameter,
+                                        mScope: kAudioUnitScope_Global, mElement: 0)
+        AUParameterListenerNotify(nil, nil, &change)
+    }
+
+    // MARK: Plug-in presets, parameters and state (D-11, D-13)
+
+    public func isLoaded(slot: UUID) -> Bool { units[slot.uuidString] != nil }
+
+    public func presets(slot: UUID) -> [UnitPreset] {
+        guard let unit = units[slot.uuidString] else { return [] }
+        var list: [UnitPreset] = []
+        var array: Unmanaged<CFArray>?
+        var size = UInt32(MemoryLayout<CFArray>.size)
+        if AudioUnitGetProperty(unit, kAudioUnitProperty_FactoryPresets, kAudioUnitScope_Global, 0, &array, &size) == noErr,
+           let cf = array?.takeRetainedValue() {
+            for i in 0..<CFArrayGetCount(cf) {
+                guard let raw = CFArrayGetValueAtIndex(cf, i) else { continue }
+                let p = raw.assumingMemoryBound(to: AUPreset.self).pointee
+                list.append(UnitPreset(number: p.presetNumber, name: p.presetName.map { $0.takeUnretainedValue() as String } ?? "Preset \(p.presetNumber)"))
             }
         }
-        guard AudioUnitInitialize(unit) == noErr else { AudioComponentInstanceDispose(unit); return nil }
-        return unit
+        // User presets: .aupreset files in ~/Library/Audio/Presets/<manufacturer>/<plug-in>/ (where hosts save them).
+        if let comp = AudioComponentInstanceGetComponent(unit) as AudioComponent? {
+            var name: Unmanaged<CFString>?
+            if AudioComponentCopyName(comp, &name) == noErr, let full = name?.takeRetainedValue() as String? {
+                let parts = full.components(separatedBy: ": ")
+                if parts.count >= 2 {
+                    let dir = FileManager.default.homeDirectoryForCurrentUser
+                        .appendingPathComponent("Library/Audio/Presets/\(parts[0])/\(parts.dropFirst().joined(separator: ": "))")
+                    let files = (try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil)) ?? []
+                    for (i, f) in files.filter({ $0.pathExtension == "aupreset" }).sorted(by: { $0.lastPathComponent < $1.lastPathComponent }).enumerated() {
+                        list.append(UnitPreset(number: Int32(-1 - i), name: f.deletingPathExtension().lastPathComponent, file: f.path))
+                    }
+                }
+            }
+        }
+        return list
+    }
+
+    public func currentPreset(slot: UUID) -> UnitPreset? {
+        guard let unit = units[slot.uuidString] else { return nil }
+        var p = AUPreset(presetNumber: 0, presetName: nil)
+        var size = UInt32(MemoryLayout<AUPreset>.size)
+        guard AudioUnitGetProperty(unit, kAudioUnitProperty_PresentPreset, kAudioUnitScope_Global, 0, &p, &size) == noErr,
+              let name = p.presetName?.takeRetainedValue() as String? else { return nil }
+        return UnitPreset(number: p.presetNumber, name: name)
+    }
+
+    public func setPreset(_ preset: UnitPreset, slot: UUID) -> Bool {
+        guard let unit = units[slot.uuidString] else { return false }
+        if let file = preset.file {
+            guard let data = FileManager.default.contents(atPath: file), setClassInfoKeepingName(unit, data, preset) else { return false }
+            return true
+        }
+        var p = AUPreset(presetNumber: preset.number, presetName: Unmanaged.passUnretained(preset.name as CFString))
+        let st = AudioUnitSetProperty(unit, kAudioUnitProperty_PresentPreset, kAudioUnitScope_Global, 0, &p, UInt32(MemoryLayout<AUPreset>.size))
+        if st == noErr { Self.notifyAllParametersChanged(unit) }
+        return st == noErr
+    }
+
+    private func setClassInfoKeepingName(_ unit: AudioUnit, _ data: Data, _ preset: UnitPreset) -> Bool {
+        guard Self.setClassInfo(unit, data) else { return false }
+        var p = AUPreset(presetNumber: preset.number, presetName: Unmanaged.passUnretained(preset.name as CFString))
+        AudioUnitSetProperty(unit, kAudioUnitProperty_PresentPreset, kAudioUnitScope_Global, 0, &p, UInt32(MemoryLayout<AUPreset>.size))
+        return true
+    }
+
+    public func parameters(slot: UUID) -> [UnitParameter] {
+        guard let unit = units[slot.uuidString] else { return [] }
+        var size: UInt32 = 0
+        var w: DarwinBoolean = false
+        guard AudioUnitGetPropertyInfo(unit, kAudioUnitProperty_ParameterList, kAudioUnitScope_Global, 0, &size, &w) == noErr, size > 0 else { return [] }
+        var ids = [AudioUnitParameterID](repeating: 0, count: Int(size) / MemoryLayout<AudioUnitParameterID>.size)
+        guard AudioUnitGetProperty(unit, kAudioUnitProperty_ParameterList, kAudioUnitScope_Global, 0, &ids, &size) == noErr else { return [] }
+        return ids.compactMap { id in
+            var info = AudioUnitParameterInfo()
+            var s = UInt32(MemoryLayout<AudioUnitParameterInfo>.size)
+            guard AudioUnitGetProperty(unit, kAudioUnitProperty_ParameterInfo, kAudioUnitScope_Global, id, &info, &s) == noErr else { return nil }
+            let name = info.cfNameString.map { $0.takeUnretainedValue() as String }
+                ?? withUnsafeBytes(of: info.name) { String(cString: $0.bindMemory(to: CChar.self).baseAddress!) }
+            var v: Float = 0
+            AudioUnitGetParameter(unit, id, kAudioUnitScope_Global, 0, &v)
+            return UnitParameter(id: id, name: name, min: info.minValue, max: info.maxValue, value: v, unit: Self.unitName(info))
+        }
+    }
+
+    static func unitName(_ info: AudioUnitParameterInfo) -> String {
+        switch info.unit {
+        case .decibels: return "dB"
+        case .hertz: return "Hz"
+        case .percent: return "%"
+        case .milliseconds: return "ms"
+        case .seconds: return "s"
+        case .cents: return "cents"
+        case .customUnit: return info.unitName.map { $0.takeUnretainedValue() as String } ?? ""
+        default: return ""
+        }
+    }
+
+    public func setParameter(_ id: UInt32, _ value: Float, slot: UUID) {
+        guard let unit = units[slot.uuidString] else { return }
+        AudioUnitSetParameter(unit, id, kAudioUnitScope_Global, 0, value, 0)
+        var change = AudioUnitParameter(mAudioUnit: unit, mParameterID: id, mScope: kAudioUnitScope_Global, mElement: 0)
+        AUParameterListenerNotify(nil, nil, &change)
+    }
+
+    public func state(slot: UUID) -> Data? { units[slot.uuidString].flatMap(Self.classInfo) }
+
+    @discardableResult public func setState(_ state: Data?, slot: UUID) -> Bool {
+        let key = slot.uuidString
+        guard let unit = units[key], let data = state ?? defaultStates[key] else { return false }
+        return Self.setClassInfo(unit, data)
     }
 
     /// A live plug-in instance (for showing its own window).
@@ -253,9 +390,37 @@ public final class TapEngine: SoundEngine {
             p.pointee.muted = o.muted ? 1 : 0
             p.pointee.role = Int32(o.role)
             p.pointee.balance = o.balance
-            p.pointee.delayFrames = Int32(max(0, min(500, o.delayMs)) / 1000 * rate)
+            p.pointee.swap = o.swap ? 1 : 0
+            // The delay line holds engineDelayBufferSeconds; AirPlay line-up needs up to 2.5 s.
+            p.pointee.delayFrames = Int32(max(0, min(engineDelayBufferSeconds * 1000 - 100, o.delayMs)) / 1000 * rate)
             fill(&p.pointee.fx, o.effects, rate: rate)
         }
+        let test = plan.testTone.flatMap { t in outputIndex[t.uid].map { (Int32($0), Int32(t.side.rawValue)) } } ?? (-1, 0)
+        if test.0 != e.pointee.testOutput || test.1 != e.pointee.testSide {
+            e.pointee.testEnvelope = 0
+            e.pointee.testSide = test.1
+            e.pointee.testOutput = test.0
+        }
+    }
+
+    // MARK: Health (B-24)
+
+    private var lastRenders: UInt64 = 0
+    private var lastStarved: UInt64 = 0
+    private var quietChecks = 0
+
+    public func health() -> EngineHealth {
+        guard isRunning, let e = engine else { return .ok }
+        let renders = e.pointee.renders, starved = e.pointee.starved
+        defer { lastRenders = renders; lastStarved = starved }
+        if renders == lastRenders {
+            // No sound pass since the last check: allow one miss (a check right after starting).
+            quietChecks += 1
+            return quietChecks >= 2 ? .stopped("The speakers stopped taking sound.") : .ok
+        }
+        quietChecks = 0
+        let passes = renders &- lastRenders, missing = starved &- lastStarved
+        return passes > 0 && missing == passes ? .noAudio : .ok
     }
 
     private func fill(_ chain: inout gsd_chain, _ spec: EffectChain, rate: Double) {
@@ -264,9 +429,9 @@ public final class TapEngine: SoundEngine {
             stagesPtr.withMemoryRebound(to: gsd_stage.self, capacity: Int(GSD_MAX_STAGES)) { stages in
                 for (i, slot) in slots.enumerated() {
                     let st = stages.advanced(by: i)
-                    st.pointee.bypass = slot.bypass ? 1 : 0
+                    st.pointee.bypass = spec.isSkipped(slot) ? 1 : 0
                     switch slot.effect {
-                    case .equalizer(let bands, let pre), .correction(_, let bands, let pre):
+                    case .equalizer(let bands, let pre), .correction(_, let bands, let pre, _):
                         st.pointee.kind = Int32(GSD_STAGE_BIQUADS.rawValue)
                         let coefs = bands.prefix(Int(GSD_MAX_BANDS)).map { b -> gsd_coefs in
                             let q = Biquad.make(b, sampleRate: rate)
@@ -298,6 +463,7 @@ public final class TapEngine: SoundEngine {
         taps = []
         for (_, u) in units { AudioUnitUninitialize(u); AudioComponentInstanceDispose(u) }
         units = [:]
+        defaultStates = [:]
         if let e = engine { gsd_engine_destroy(e) }
         engine = nil
         sourceIndex = [:]; outputIndex = [:]

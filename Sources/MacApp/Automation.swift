@@ -30,7 +30,7 @@ final class Automation {
             let audio = AudioCapturePermission.state
             return [
                 (name: "System Audio Recording", ok: audio == .granted, detail: audio == .granted ? "allowed" : "not allowed: per-app volume, effects and lining up need it (Settings › Permissions)"),
-                (name: "Accessibility", ok: MediaKeys.trusted, detail: MediaKeys.trusted ? "allowed" : "not allowed: the volume and brightness keys work the normal macOS way"),
+                Automation.keysCheck(state.automation.keys),
                 (name: "Local control", ok: true, detail: "on"),
             ]
         }
@@ -42,6 +42,7 @@ final class Automation {
         hotKeys.handler = { [weak self] action in
             guard let self else { return }
             let fine = NSEvent.modifierFlags.contains([.shift, .option]) && action.kind != .panel
+            self.state.stats.countShortcut()   // A-27
             if let kind = self.center.perform(action, fine: fine) { self.feedback(kind) }
         }
         state.$automation.removeDuplicates().sink { [weak self] a in
@@ -61,7 +62,13 @@ final class Automation {
                 server?.stop(); server = nil
             }
         }
-        if a.shortcuts != applied?.shortcuts { hotKeys.register(a.shortcuts) }
+        if a.shortcuts != applied?.shortcuts {
+            // Key takeover may hold an F-key a new shortcut wants (J-14): it lets go first and picks again after.
+            let keys = (NSApp.delegate as? AppDelegate)?.keys
+            keys?.shortcutsWillChange()
+            hotKeys.register(a.shortcuts)
+            if applied != nil { keys?.shortcutsDidChange() }
+        }
         if a.midi.enabled != applied?.midi.enabled {
             if a.midi.enabled {
                 midiInput = MIDIInput { [weak self] dev, s, d1, d2 in self?.midi.handle(device: dev, status: s, data1: d1, data2: d2) }
@@ -86,6 +93,9 @@ final class Automation {
         case "panel": togglePanel()
         case "volume": hud.showVolume()
         case "brightness": hud.showBrightness()
+        case "preset":
+            // H-08: switching by shortcut, controller or the menu bar menu shows the preset's name.
+            if let id = state.presets.list.lastApplied, let p = state.presets.preset(id) { hud.showPreset(p) }
         case "input":
             guard let i = s.defaultInput else { return }
             let m = s.inputMuted(i)
@@ -103,6 +113,14 @@ final class Automation {
             if rows.count == 1 { hud.show(headline: rows[0]) }
             else { hud.show(headline: HUDRow(id: "apps", symbol: "square.stack.3d.up.fill", title: "\(rows.count) Apps", level: rows.map(\.level).reduce(0, +) / Double(rows.count), muted: rows.allSatisfy(\.muted)), rows: rows) }
         }
+    }
+
+    /// The `doctor` line about the volume and brightness keys (J-14).
+    static func keysCheck(_ k: KeyTakeoverPrefs) -> (name: String, ok: Bool, detail: String) {
+        if k.keys.isEmpty { return (name: "Volume and brightness keys", ok: true, detail: "left to macOS (both switches off)") }
+        if k.mode == .noPermission { return (name: "Volume and brightness keys", ok: true, detail: "taken without a permission (key mapping)") }
+        let t = EventTapKeys.trusted
+        return (name: "Accessibility", ok: t, detail: t ? "allowed (Full Compatibility keys)" : "not allowed: the volume and brightness keys work the normal macOS way")
     }
 
     // MARK: Command line install (J-07)
@@ -190,6 +208,8 @@ final class HotKeys {
             var hk = EventHotKeyID()
             GetEventParameter(event, EventParamName(kEventParamDirectObject), EventParamType(typeEventHotKeyID), nil,
                               MemoryLayout<EventHotKeyID>.size, nil, &hk)
+            // Other hotkeys of this app (the F-keys of key takeover, J-14) have their own handler.
+            guard hk.signature == OSType(0x4753_4448) else { return OSStatus(eventNotHandledErr) }
             let keys = Unmanaged<HotKeys>.fromOpaque(user).takeUnretainedValue()
             let id = hk.id
             DispatchQueue.main.async { MainActor.assumeIsolated { if let a = keys.actions[id] { keys.handler?(a) } } }

@@ -45,6 +45,11 @@ enum DisplayConfigurator {
         }
     }
 
+    /// Moves one display in the arrangement; macOS fixes up overlaps and gaps itself when it commits.
+    static func setOrigin(_ id: CGDirectDisplayID, x: Int32, y: Int32) -> Bool {
+        transaction(.permanently) { CGConfigureDisplayOrigin($0, id, x, y) }
+    }
+
     /// Switches a display off or on with SLSConfigureDisplayEnabled, committed permanently (what makes a
     /// disconnect stick). The caller must make sure DDC is idle first.
     static func setEnabled(_ id: CGDirectDisplayID, _ enabled: Bool) -> Bool {

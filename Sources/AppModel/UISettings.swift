@@ -74,10 +74,27 @@ public enum SeasonalEffect: String, Codable, CaseIterable, Identifiable, Sendabl
     public var title: String { self == .auto ? "Automatic (Seasonal)" : self == .snow ? "Snow" : "Off" }
 }
 
-/// Menu bar icons: our own drawn level icon plus symbol choices.
+/// Menu bar icons: our own drawn level icon plus symbol choices. The last eight unlock with listening time (A-27).
 public enum MenuIcon: String, Codable, CaseIterable, Identifiable, Sendable {
     case level, classic, piano, guitar, mic, metronome, tuningFork, note, notes, headphones, radio, waveform
+    case leaf, drop, flame, sun, moon, mountains, globe, sparkles
     public var id: String { rawValue }
+    /// Hours of listening that unlock this icon; nil = always available.
+    public var unlockHours: Double? {
+        switch self {
+        case .leaf: return 1
+        case .drop: return 5
+        case .flame: return 10
+        case .sun: return 25
+        case .moon: return 50
+        case .mountains: return 100
+        case .globe: return 200
+        case .sparkles: return 400
+        default: return nil
+        }
+    }
+    /// The icons unlocked by listening time, first to last.
+    public static var unlockable: [MenuIcon] { allCases.filter { $0.unlockHours != nil } }
     public var title: String {
         switch self {
         case .level: return "Grabwell (fills with volume)"
@@ -92,6 +109,14 @@ public enum MenuIcon: String, Codable, CaseIterable, Identifiable, Sendable {
         case .headphones: return "Headphones"
         case .radio: return "Radio"
         case .waveform: return "Waveform"
+        case .leaf: return "Leaf"
+        case .drop: return "Raindrop"
+        case .flame: return "Flame"
+        case .sun: return "Sun"
+        case .moon: return "Moon and Stars"
+        case .mountains: return "Mountains"
+        case .globe: return "Globe"
+        case .sparkles: return "Sparkles"
         }
     }
     public var symbol: String {
@@ -108,6 +133,14 @@ public enum MenuIcon: String, Codable, CaseIterable, Identifiable, Sendable {
         case .headphones: return "headphones"
         case .radio: return "radio"
         case .waveform: return "waveform"
+        case .leaf: return "leaf"
+        case .drop: return "drop"
+        case .flame: return "flame"
+        case .sun: return "sun.max"
+        case .moon: return "moon.stars"
+        case .mountains: return "mountain.2"
+        case .globe: return "globe"
+        case .sparkles: return "sparkles"
         }
     }
 }
@@ -135,10 +168,23 @@ public struct UISettings: Codable, Equatable, Sendable {
     public var hudDetail = true
     public var hudPosition: HUDPosition = .bottom
     public var hudHideInFullScreen = true
+    /// Show the preset's name in the centre of the screen when it's switched by a shortcut, a controller or the
+    /// menu bar menu (H-08).
+    public var presetHint = true
     public var scrollToAdjust = true
     public var checkUpdates = true
     public var seasonal: SeasonalEffect = .auto
     public var showIntro = true
+    /// A notification when a menu bar icon unlocks (A-27, N-10).
+    public var notifyUnlocks = true
+    /// The update already announced, so each version is announced once (Q-25).
+    public var announcedUpdate: String?
+    /// The version that last ran, to tell an update from a first launch (N-11).
+    public var lastVersion: String?
+    /// Features already announced as needing a permission (N-11).
+    public var announcedPermissionFeatures: Set<String> = []
+    /// "Tidy up your menu bar" was seen or dismissed (A-26).
+    public var menuBarTipDone = false
     public init() {}
 
     public func layout(_ card: PanelCard) -> RowLayout {
@@ -223,7 +269,11 @@ extension UISettings {
         accent = c(.accent, accent); accentHex = c(.accentHex, accentHex); accentHex2 = c(.accentHex2, accentHex2)
         menuIcon = c(.menuIcon, menuIcon); hudEnabled = c(.hudEnabled, hudEnabled); hudDetail = c(.hudDetail, hudDetail)
         hudPosition = c(.hudPosition, hudPosition); hudHideInFullScreen = c(.hudHideInFullScreen, hudHideInFullScreen)
+        presetHint = c(.presetHint, presetHint)
         scrollToAdjust = c(.scrollToAdjust, scrollToAdjust); checkUpdates = c(.checkUpdates, checkUpdates)
         seasonal = c(.seasonal, seasonal); showIntro = c(.showIntro, showIntro)
+        notifyUnlocks = c(.notifyUnlocks, notifyUnlocks); announcedUpdate = c(.announcedUpdate, nil)
+        lastVersion = c(.lastVersion, nil); announcedPermissionFeatures = c(.announcedPermissionFeatures, announcedPermissionFeatures)
+        menuBarTipDone = c(.menuBarTipDone, menuBarTipDone)
     }
 }

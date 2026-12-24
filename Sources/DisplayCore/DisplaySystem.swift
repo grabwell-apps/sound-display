@@ -20,6 +20,17 @@ public enum UpscaleTechnique: String, Codable, CaseIterable, Sendable {
     case metal
 }
 
+/// Whether brightness above 100% can be shown on a display right now (Q-20, Q-21).
+public enum UpscaleReadiness: String, Equatable, Sendable {
+    /// It can, and what was asked for is showing.
+    case ready
+    /// The screen hasn't made its extra (EDR/HDR) range available yet: after wake or reconnect, while macOS
+    /// switches the screen into EDR for the Metal overlay, or while an external monitor's HDR is off.
+    case waitingForEDR
+    /// It can't be applied for now: the screen isn't ready, Metal isn't available, or macOS refused the table.
+    case unavailable
+}
+
 public struct DisplayMode: Hashable, Codable, Sendable, Identifiable {
     /// The system's mode number (what switching uses).
     public var id: Int32
@@ -69,14 +80,17 @@ public struct DisplayInfo: Identifiable, Equatable, Sendable {
     public var currentMode: DisplayMode?
     /// Can be switched off without unplugging (Apple silicon, macOS 15+; never the main or the last active screen).
     public var canDisconnect: Bool
+    /// Where it sits in the arrangement, in points; the main display's top-left corner is (0, 0).
+    public var bounds: CGRect
 
     public init(id: CGDirectDisplayID, uuid: String, name: String, isBuiltIn: Bool = false, isMain: Bool = false,
                 isVirtual: Bool = false, isOurVirtual: Bool = false, control: BrightnessControl = .software,
                 hasVolume: Bool = false, maxUpscale: Double = 1, modes: [DisplayMode] = [], currentMode: DisplayMode? = nil,
-                canDisconnect: Bool = false) {
+                canDisconnect: Bool = false, bounds: CGRect? = nil) {
         self.id = id; self.uuid = uuid; self.name = name; self.isBuiltIn = isBuiltIn; self.isMain = isMain
         self.isVirtual = isVirtual; self.isOurVirtual = isOurVirtual; self.control = control; self.hasVolume = hasVolume
         self.maxUpscale = maxUpscale; self.modes = modes; self.currentMode = currentMode; self.canDisconnect = canDisconnect
+        self.bounds = bounds ?? CGRect(x: 0, y: 0, width: currentMode?.width ?? 1920, height: currentMode?.height ?? 1080)
     }
 }
 
@@ -99,6 +113,9 @@ public protocol DisplaySystem: AnyObject {
     func setDim(_ id: CGDirectDisplayID, _ factor: Double)
     /// Brightness above 100%: 1 = off, up to `maxUpscale`.
     func setUpscale(_ id: CGDirectDisplayID, _ factor: Double, technique: UpscaleTechnique)
+    /// Whether brightness above 100% can show on this display now, with this technique. Asked before and after
+    /// `setUpscale` (the Metal overlay is what asks the screen for its extended range).
+    func upscaleReadiness(_ id: CGDirectDisplayID, technique: UpscaleTechnique) -> UpscaleReadiness
 
     func volume(_ id: CGDirectDisplayID) -> Double?
     func setVolume(_ id: CGDirectDisplayID, _ value: Double)
@@ -107,6 +124,8 @@ public protocol DisplaySystem: AnyObject {
     /// Switches mode. Returns false if the system refused.
     @discardableResult func setMode(_ id: CGDirectDisplayID, _ mode: DisplayMode) -> Bool
     @discardableResult func setMain(_ id: CGDirectDisplayID) -> Bool
+    /// Moves a display in the arrangement (top-left corner, in points). Returns false if refused.
+    @discardableResult func setOrigin(_ id: CGDirectDisplayID, _ origin: CGPoint) -> Bool
     /// Switches a display off without unplugging (Apple silicon). Returns false if refused.
     @discardableResult func disconnect(_ id: CGDirectDisplayID) -> Bool
     /// Switches a display back on, by its uuid.
@@ -131,6 +150,13 @@ public final class FakeDisplaySystem: DisplaySystem {
     public var onChange: (() -> Void)?
     public private(set) var log: [String] = []
     private var nextVirtual: CGDirectDisplayID = 9000
+    /// Test knobs. `refuse`: these operations return false ("mode", "origin", "brightness", "disconnect",
+    /// "reconnect"). `stall`: these return true but only take effect at `settle()` (a display that is slow to
+    /// answer, for timeouts). `upscaleReady`: what `upscaleReadiness` answers per display (default ready).
+    public var refuse: Set<String> = []
+    public var stall: Set<String> = []
+    public var upscaleReady: [CGDirectDisplayID: UpscaleReadiness] = [:]
+    private var stalled: [() -> Void] = []
 
     public init(_ list: [DisplayInfo] = FakeDisplaySystem.sample) {
         self.list = list
@@ -145,46 +171,78 @@ public final class FakeDisplaySystem: DisplaySystem {
         DisplayMode(id: 4, width: 3024, height: 1964, pixelWidth: 3024, pixelHeight: 1964, refreshRate: 120, hiDPI: false, isNative: true),
     ]
 
+    public static let dellModes: [DisplayMode] = [
+        DisplayMode(id: 10, width: 2560, height: 1440, pixelWidth: 5120, pixelHeight: 2880, refreshRate: 60, hiDPI: true, isDefault: true),
+        DisplayMode(id: 11, width: 3840, height: 2160, pixelWidth: 3840, pixelHeight: 2160, refreshRate: 60, hiDPI: false, isNative: true),
+    ]
+
     public static let sample: [DisplayInfo] = [
         DisplayInfo(id: 1, uuid: "BUILTIN", name: "Built-in Retina Display", isBuiltIn: true, isMain: true, control: .native,
-                    maxUpscale: 2, modes: sampleModes, currentMode: sampleModes[0]),
+                    maxUpscale: 2, modes: sampleModes, currentMode: sampleModes[0], bounds: CGRect(x: 0, y: 0, width: 1512, height: 982)),
         DisplayInfo(id: 2, uuid: "DELL", name: "DELL U2723QE", control: .ddc, hasVolume: true,
-                    modes: [DisplayMode(id: 10, width: 2560, height: 1440, pixelWidth: 5120, pixelHeight: 2880, refreshRate: 60, hiDPI: true, isDefault: true),
-                            DisplayMode(id: 11, width: 3840, height: 2160, pixelWidth: 3840, pixelHeight: 2160, refreshRate: 60, hiDPI: false, isNative: true)],
-                    canDisconnect: true),
-        DisplayInfo(id: 3, uuid: "TV", name: "Living Room TV", control: .software, canDisconnect: true),
+                    modes: dellModes, currentMode: dellModes[0], canDisconnect: true, bounds: CGRect(x: 1512, y: 0, width: 2560, height: 1440)),
+        DisplayInfo(id: 3, uuid: "TV", name: "Living Room TV", control: .software, canDisconnect: true,
+                    bounds: CGRect(x: -1920, y: 0, width: 1920, height: 1080)),
     ]
 
     public func displays() -> [DisplayInfo] { list }
     public func disconnectedDisplays() -> [DisplayInfo] { off }
     public func brightness(_ id: CGDirectDisplayID) -> Double? { hardware[id] }
     public func setBrightness(_ id: CGDirectDisplayID, _ value: Double) -> Bool {
-        guard hardware[id] != nil else { return false }
+        guard hardware[id] != nil, !refuse.contains("brightness") else { return false }
         hardware[id] = max(0, min(1, value)); log.append("brightness \(id) \(String(format: "%.2f", value))"); return true
     }
     public func setDim(_ id: CGDirectDisplayID, _ factor: Double) { dims[id] = factor; log.append("dim \(id) \(String(format: "%.2f", factor))") }
     public func setUpscale(_ id: CGDirectDisplayID, _ factor: Double, technique: UpscaleTechnique) {
         upscales[id] = factor; log.append("upscale \(id) \(String(format: "%.2f", factor)) \(technique.rawValue)")
     }
+    public func upscaleReadiness(_ id: CGDirectDisplayID, technique: UpscaleTechnique) -> UpscaleReadiness { upscaleReady[id] ?? .ready }
     public func volume(_ id: CGDirectDisplayID) -> Double? { volumes[id] }
     public func setVolume(_ id: CGDirectDisplayID, _ value: Double) { if volumes[id] != nil { volumes[id] = value } }
     public func setMuted(_ id: CGDirectDisplayID, _ muted: Bool) { log.append("mute \(id) \(muted)") }
     public func setMode(_ id: CGDirectDisplayID, _ mode: DisplayMode) -> Bool {
-        guard let i = list.firstIndex(where: { $0.id == id }), list[i].modes.contains(mode) else { return false }
-        list[i].currentMode = mode; log.append("mode \(id) \(mode.id)"); onChange?(); return true
+        guard !refuse.contains("mode"), let i = list.firstIndex(where: { $0.id == id }), list[i].modes.contains(mode) else { return false }
+        log.append("mode \(id) \(mode.id)")
+        return later("mode") { [self] in
+            guard let i = list.firstIndex(where: { $0.id == id }) else { return }
+            list[i].currentMode = mode
+            list[i].bounds.size = CGSize(width: mode.width, height: mode.height)
+        }
     }
+    public func setOrigin(_ id: CGDirectDisplayID, _ origin: CGPoint) -> Bool {
+        guard !refuse.contains("origin"), list.contains(where: { $0.id == id }) else { return false }
+        log.append("origin \(id) \(Int(origin.x)),\(Int(origin.y))")
+        return later("origin") { [self] in
+            if let i = list.firstIndex(where: { $0.id == id }) { list[i].bounds.origin = origin }
+        }
+    }
+    /// Applies a change now, or at `settle()` when that kind is stalled; then announces it.
+    private func later(_ kind: String, _ change: @escaping () -> Void) -> Bool {
+        let run = { [weak self] in change(); self?.onChange?() }
+        if stall.contains(kind) { stalled.append(run) } else { run() }
+        return true
+    }
+    /// Test helper: the stalled changes take effect.
+    public func settle() { let s = stalled; stalled = []; for r in s { r() } }
     public func setMain(_ id: CGDirectDisplayID) -> Bool {
         guard list.contains(where: { $0.id == id }) else { return false }
         for i in list.indices { list[i].isMain = list[i].id == id }
         log.append("main \(id)"); onChange?(); return true
     }
     public func disconnect(_ id: CGDirectDisplayID) -> Bool {
-        guard let i = list.firstIndex(where: { $0.id == id }), list[i].canDisconnect, !list[i].isMain, list.count > 1 else { return false }
-        off.append(list.remove(at: i)); log.append("disconnect \(id)"); onChange?(); return true
+        guard !refuse.contains("disconnect"), let i = list.firstIndex(where: { $0.id == id }), list[i].canDisconnect, !list[i].isMain,
+              list.count > 1 else { return false }
+        log.append("disconnect \(id)")
+        return later("disconnect") { [self] in
+            if let i = list.firstIndex(where: { $0.id == id }) { off.append(list.remove(at: i)) }
+        }
     }
     public func reconnect(uuid: String) -> Bool {
-        guard let i = off.firstIndex(where: { $0.uuid == uuid }) else { return false }
-        list.append(off.remove(at: i)); log.append("reconnect \(uuid)"); onChange?(); return true
+        guard !refuse.contains("reconnect"), off.contains(where: { $0.uuid == uuid }) else { return false }
+        log.append("reconnect \(uuid)")
+        return later("reconnect") { [self] in
+            if let i = off.firstIndex(where: { $0.uuid == uuid }) { list.append(off.remove(at: i)) }
+        }
     }
     public func createVirtualDisplay(name: String, width: Int, height: Int, refreshRate: Double, hiDPI: Bool) -> CGDirectDisplayID? {
         nextVirtual += 1

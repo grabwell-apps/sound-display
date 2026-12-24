@@ -30,6 +30,8 @@ public struct AudioDevice: Identifiable, Equatable, Sendable {
     public var sampleRate: Double
     /// Total output latency in frames (device + safety offset + stream), for lining up speakers.
     public var outputLatencyFrames: Int
+    /// False when the device doesn't report its latency (automatic line-up is then off, B-25).
+    public var latencyKnown: Bool
 
     public var hasOutput: Bool { outputChannels > 0 }
     public var hasInput: Bool { inputChannels > 0 }
@@ -38,12 +40,12 @@ public struct AudioDevice: Identifiable, Equatable, Sendable {
     public init(uid: String, name: String, objectID: UInt32 = 0, transport: Transport = .other, manufacturer: String = "",
                 outputChannels: Int = 2, inputChannels: Int = 0, volume: Float? = 0.5, muted: Bool? = false,
                 inputVolume: Float? = nil, inputMuted: Bool? = nil, isOurs: Bool = false, dataSource: String? = nil,
-                sampleRate: Double = 48_000, outputLatencyFrames: Int = 0) {
+                sampleRate: Double = 48_000, outputLatencyFrames: Int = 0, latencyKnown: Bool = true) {
         self.uid = uid; self.name = name; self.objectID = objectID; self.transport = transport
         self.manufacturer = manufacturer; self.outputChannels = outputChannels; self.inputChannels = inputChannels
         self.volume = volume; self.muted = muted; self.inputVolume = inputVolume; self.inputMuted = inputMuted
         self.isOurs = isOurs; self.dataSource = dataSource; self.sampleRate = sampleRate
-        self.outputLatencyFrames = outputLatencyFrames
+        self.outputLatencyFrames = outputLatencyFrames; self.latencyKnown = latencyKnown
     }
 }
 
@@ -83,6 +85,10 @@ public protocol AudioSystem: AnyObject {
     /// The sources a device can switch between (e.g. which AirPlay receivers macOS's AirPlay device can play to).
     func dataSources(uid: String) -> [DataSource]
     @discardableResult func setDataSource(uid: String, id: UInt32) -> Bool
+
+    /// macOS's alert volume, 0…1 (B-20); nil when it can't be read.
+    func alertVolume() -> Float?
+    func setAlertVolume(_ value: Float)
 }
 
 public struct DataSource: Hashable, Sendable, Identifiable {
@@ -165,6 +171,16 @@ public final class FakeAudioSystem: AudioSystem {
     public func addAirPlay() {
         sources["AirPlay-Device"] = [DataSource(id: 1, name: "Living Room", selected: true), DataSource(id: 2, name: "Bedroom TV", selected: false)]
         plug(Self.airPlay)
+    }
+
+    public var alertLevel: Float? = 0.75
+    public func alertVolume() -> Float? { alertLevel }
+    public func setAlertVolume(_ value: Float) {
+        alertLevel = max(0, min(1, value)); log.append("alert volume \(String(format: "%.2f", alertLevel ?? 0))")
+    }
+    /// Test helper: a device changes its sample rate (e.g. Bluetooth headphones drop to call quality).
+    public func setSampleRate(_ uid: String, _ rate: Double) {
+        if let i = deviceList.firstIndex(where: { $0.uid == uid }) { deviceList[i].sampleRate = rate; changed() }
     }
 
     /// Test helpers: plug and unplug.

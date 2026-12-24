@@ -28,6 +28,14 @@ final class StatusItemController: NSObject, NSMenuDelegate {
         panel.anchor = { [weak self] in self?.item.button?.window?.frame }
         state.objectWillChange.debounce(for: .milliseconds(30), scheduler: RunLoop.main)
             .sink { [weak self] in self?.redraw() }.store(in: &bag)
+        NotificationCenter.default.addObserver(forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { DispatchQueue.main.asyncAfter(deadline: .now() + 1) { self?.checkVisibility() } }
+        }
+        if let w = item.button?.window {
+            NotificationCenter.default.addObserver(forName: NSWindow.didChangeOcclusionStateNotification, object: w, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.checkVisibility() }
+            }
+        }
         redraw()
         // Scrolling over the icon changes the group volume.
         scrollMonitor = NSEvent.addLocalMonitorForEvents(matching: .scrollWheel) { [weak self] e in
@@ -63,8 +71,29 @@ final class StatusItemController: NSObject, NSMenuDelegate {
         let s = state.sound
         let muted = s.masterMuted
         let partly = !muted && s.activeGroup.contains(where: s.isMuted)
-        b.image = MenuBarIcon.make(style: state.ui.menuIcon, level: Double(s.masterVolume), muted: muted, partlyMuted: partly)
+        b.image = MenuBarIcon.make(style: state.effectiveMenuIcon, level: Double(s.masterVolume), muted: muted, partlyMuted: partly)
         b.toolTip = "\(Brand.name): \(Int((s.masterVolume * 100).rounded()))%\(muted ? " (muted)" : "")"
+    }
+
+    // MARK: Is the icon on screen? (A-26, R-09)
+
+    /// Measures what can be measured: the icon's window frame against the screens and their notch, and macOS's
+    /// visibility flag for that window. On systems where another process draws menu bar items, it stays "can't tell".
+    func checkVisibility() {
+        let w = item.button?.window
+        let screens = NSScreen.screens.map { s -> ScreenArea in
+            var notch: CGRect?
+            if let l = s.auxiliaryTopLeftArea, let r = s.auxiliaryTopRightArea, r.minX > l.maxX {
+                notch = CGRect(x: s.frame.minX + l.maxX, y: s.frame.maxY - max(l.height, r.height), width: r.minX - l.maxX, height: max(l.height, r.height))
+            }
+            return ScreenArea(frame: s.frame, notch: notch)
+        }
+        // macOS's visibility flag is only trusted while this app is in front with its menu bar showing (another app
+        // in full screen, a hidden menu bar or a locked screen also make it "not visible").
+        let trusted = NSApp.isActive && NSMenu.menuBarVisible()
+        let result = MenuBarIconCheck.evaluate(iconFrame: w?.frame, occludedVisible: trusted ? w.map { $0.occlusionState.contains(.visible) } : nil,
+                                               screens: screens)
+        if state.menuBarIcon != result { state.menuBarIcon = result }
     }
 
     // MARK: Quick menu

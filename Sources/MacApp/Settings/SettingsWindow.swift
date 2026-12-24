@@ -31,17 +31,17 @@ enum SettingsPage: String, CaseIterable, Identifiable {
     /// Words that find this page in Settings search.
     var keywords: [String] {
         switch self {
-        case .general: return ["launch at login", "start", "updates", "introduction", "tour"]
+        case .general: return ["launch at login", "start", "updates", "introduction", "tour", "menu bar", "sound icon", "notch"]
         case .panel: return ["cards", "favorites", "order", "size", "compact", "comfortable", "spacious", "custom", "readouts", "decibels", "tabs", "navigation", "rows"]
-        case .appearance: return ["dark", "light", "accent", "gradient", "colour", "color", "menu bar icon", "hud", "snow", "seasonal", "notice"]
-        case .control: return ["adjustment step", "step", "scroll", "hud position", "full screen", "fine", "brightness technique", "gamma", "metal"]
+        case .appearance: return ["dark", "light", "accent", "gradient", "colour", "color", "menu bar icon", "hud", "snow", "seasonal", "notice", "automatic notices", "preset hint", "statistics", "listening", "unlock"]
+        case .control: return ["adjustment step", "step", "scroll", "hud position", "full screen", "fine", "brightness technique", "gamma", "metal", "prepare audio processing", "effects", "gap", "latency"]
         case .sound: return ["line up", "latency", "alerts", "idle apps", "auto-pause", "pause music", "calls", "headphones quality", "bluetooth", "app volume"]
         case .displays: return ["brightness", "resolution", "refresh", "hidpi", "extra dim", "upscaling", "follow built-in", "virtual display", "disconnect"]
-        case .shortcuts: return ["hotkeys", "keyboard", "global shortcuts", "media keys", "accessibility"]
+        case .shortcuts: return ["hotkeys", "keyboard", "global shortcuts", "media keys", "accessibility", "takeover", "volume keys", "brightness keys", "full compatibility", "no permission", "next input", "next preset"]
         case .controllers: return ["midi", "cli", "command line", "mcp", "ai", "terminal", "local control", "fader", "learn"]
         case .deviceGuard: return ["lock output", "lock input", "lock volume", "priority", "zoom", "keep"]
-        case .permissions: return ["system audio recording", "accessibility", "automation", "privacy"]
-        case .about: return ["version", "credits", "licences", "licenses", "crisp", "diagnostics", "feedback", "help"]
+        case .permissions: return ["system audio recording", "accessibility", "automation", "privacy", "notifications"]
+        case .about: return ["version", "credits", "licences", "licenses", "crisp", "opra", "headphone catalogue", "diagnostics", "feedback", "help", "mark problem time"]
         }
     }
 }
@@ -50,6 +50,15 @@ enum SettingsPage: String, CaseIterable, Identifiable {
 final class SettingsModel: ObservableObject {
     @Published var page: SettingsPage = .general
     @Published var search = ""
+    /// The group to scroll to after choosing a search result (R-10).
+    @Published var anchor: String?
+
+    /// Opens a search result: its page, scrolled to its group; the search is cleared.
+    func open(_ e: SettingsSearch.Entry) {
+        page = SettingsPage(rawValue: e.page) ?? .general
+        search = ""
+        anchor = e.group
+    }
 }
 
 @MainActor
@@ -101,11 +110,8 @@ struct SettingsView: View {
     @EnvironmentObject var model: SettingsModel
     @FocusState private var searchFocused: Bool
 
-    var pages: [SettingsPage] {
-        let q = model.search.trimmingCharacters(in: .whitespaces).lowercased()
-        guard !q.isEmpty else { return SettingsPage.allCases }
-        return SettingsPage.allCases.filter { $0.title.lowercased().contains(q) || $0.keywords.contains { $0.contains(q) } }
-    }
+    var pages: [SettingsPage] { SettingsPage.allCases }
+    var query: String { model.search.trimmingCharacters(in: .whitespaces) }
 
     var body: some View {
         NavigationSplitView {
@@ -114,7 +120,7 @@ struct SettingsView: View {
                     .textFieldStyle(.roundedBorder)
                     .focused($searchFocused)
                     .padding(.horizontal, 10).padding(.top, 8)
-                    .onSubmit { if let first = pages.first { model.page = first } }
+                    .onSubmit { if let first = SettingsSearch.search(query).first { model.open(first) } }
                 List(pages, selection: Binding(get: { model.page }, set: { if let p = $0 { model.page = p } })) { p in
                     Label(p.title, systemImage: p.symbol).tag(p)
                 }
@@ -122,15 +128,31 @@ struct SettingsView: View {
             .navigationSplitViewColumnWidth(min: 170, ideal: 190)
             .background(Button("") { searchFocused = true }.keyboardShortcut("f", modifiers: .command).hidden())
         } detail: {
-            ScrollView {
-                VStack(alignment: .leading, spacing: 16) {
-                    Text(model.page.title).font(.title2.bold())
-                    page(model.page)
+            if !query.isEmpty {
+                SearchResults(query: query)
+            } else {
+                ScrollViewReader { proxy in
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 16) {
+                            Text(model.page.title).font(.title2.bold())
+                            page(model.page)
+                        }
+                        .padding(24)
+                        .frame(maxWidth: 620, alignment: .leading)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    .onAppear { scroll(proxy) }
+                    .onChange(of: model.anchor) { _, _ in scroll(proxy) }
                 }
-                .padding(24)
-                .frame(maxWidth: 620, alignment: .leading)
-                .frame(maxWidth: .infinity, alignment: .leading)
             }
+        }
+    }
+
+    private func scroll(_ proxy: ScrollViewProxy) {
+        guard let a = model.anchor else { return }
+        DispatchQueue.main.async {
+            withAnimation { proxy.scrollTo(a, anchor: .top) }
+            model.anchor = nil
         }
     }
 
@@ -151,6 +173,41 @@ struct SettingsView: View {
     }
 }
 
+/// Settings search results across every page (R-10).
+struct SearchResults: View {
+    @EnvironmentObject var model: SettingsModel
+    let query: String
+    var body: some View {
+        let results = SettingsSearch.search(query)
+        VStack(alignment: .leading, spacing: 10) {
+            Text("Search Results").font(.title2.bold()).padding([.horizontal, .top], 24)
+            if results.isEmpty {
+                VStack(spacing: 6) {
+                    Image(systemName: "magnifyingglass").font(.title).foregroundStyle(.tertiary)
+                    Text(SettingsSearch.noResults).font(.headline).foregroundStyle(.secondary)
+                    Text("Try another word, such as “MIDI” or “step”.").font(.callout).foregroundStyle(.tertiary)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                List(results) { e in
+                    Button { model.open(e) } label: {
+                        HStack(spacing: 10) {
+                            Image(systemName: (SettingsPage(rawValue: e.page) ?? .general).symbol).frame(width: 20).foregroundStyle(.secondary)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(e.label)
+                                Text("\(SettingsSearch.pageTitle(e.page)) › \(e.group)").font(.caption).foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                        }
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+        }
+    }
+}
+
 /// A titled group of settings.
 struct SettingsGroup<Content: View>: View {
     let title: String
@@ -165,6 +222,7 @@ struct SettingsGroup<Content: View>: View {
                 .background(RoundedRectangle(cornerRadius: 10).fill(Color.primary.opacity(0.04)))
             if let footer { Text(footer).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true) }
         }
+        .id(title)   // search results scroll here (R-10)
     }
 }
 
@@ -180,10 +238,11 @@ struct GeneralPage: View {
                 loginItem = SMAppService.mainApp.status == .enabled
             }))
         }
-        SettingsGroup(title: "Updates") {
+        SettingsGroup(title: "Updates", footer: "Automatic checks run at launch and once a day, and say once per version when there's a new one (a notification, or a window when notifications are off).") {
             Toggle("Check for updates automatically", isOn: $state.ui.checkUpdates)
             Button("Check Now") { Updater.check(interactive: true) }
         }
+        MenuBarSettings()
         SettingsGroup(title: "Introduction") {
             Button("Show the Panel Tour Again") { state.ui.showIntro = true; (NSApp.delegate as? AppDelegate)?.panel.show() }
         }
@@ -241,15 +300,29 @@ struct AppearancePage: View {
             }
             Picker("Header effect", selection: $state.ui.seasonal) { ForEach(SeasonalEffect.allCases) { Text($0.title).tag($0) } }
         }
-        SettingsGroup(title: "Menu bar icon") {
-            Picker("Icon", selection: $state.ui.menuIcon) {
-                ForEach(MenuIcon.allCases) { i in Label(i.title, systemImage: i.symbol).tag(i) }
+        SettingsGroup(title: "Menu bar icon", footer: "More icons unlock as you listen.") {
+            Picker("Icon", selection: Binding(get: { state.effectiveMenuIcon }, set: { if state.stats.isUnlocked($0) { state.ui.menuIcon = $0 } })) {
+                ForEach(MenuIcon.allCases.filter { $0.unlockHours == nil }) { i in Label(i.title, systemImage: i.symbol).tag(i) }
+                Divider()
+                ForEach(MenuIcon.unlockable) { i in
+                    if let h = state.stats.hoursToUnlock(i) {
+                        Label("\(i.title) (\(h) more \(h == 1 ? "hour" : "hours") to unlock)", systemImage: "lock").tag(i).disabled(true)
+                    } else {
+                        Label(i.title, systemImage: i.symbol).tag(i)
+                    }
+                }
             }
+            IconShelf()
+            Text(state.stats.progressLine).font(.caption).foregroundStyle(.secondary)
         }
+        ListeningStatsCard()
         SettingsGroup(title: "Volume & Brightness HUD") {
             Toggle("Show the HUD", isOn: $state.ui.hudEnabled)
             Toggle("List each speaker or display in the HUD", isOn: $state.ui.hudDetail)
+        }
+        SettingsGroup(title: "Automatic notices", footer: "The preset's name shows briefly in the middle of the screen when you switch presets with a shortcut, a controller or the menu bar menu.") {
             Toggle("Show a notice when Device Guard puts something back", isOn: $state.soundSettings.guardSettings.showNotice)
+            Toggle("Show a hint when switching presets", isOn: $state.ui.presetHint)
         }
     }
 
@@ -274,7 +347,26 @@ struct ControlPage: View {
             Picker("Position", selection: $state.ui.hudPosition) { ForEach(HUDPosition.allCases) { Text($0.title).tag($0) } }
             Toggle("Hide the HUD over full-screen apps", isOn: $state.ui.hudHideInFullScreen)
         }
+        PrepareProcessingSettings()
         DisplayControlSettings()
+    }
+}
+
+/// Prepare Audio Processing, per output (D-10).
+struct PrepareProcessingSettings: View {
+    @EnvironmentObject var state: AppState
+    var body: some View {
+        SettingsGroup(title: "Prepare Audio Processing",
+                      footer: "Keeps an output ready for processing, so turning effects on or adding it to a group of outputs causes no short gap. It adds a little latency and keeps the sound engine running while the output is connected. Effects and plug-ins work without it.") {
+            let outs = state.sound.visibleOutputs
+            if outs.isEmpty { Text("No outputs connected.").foregroundStyle(.secondary) }
+            ForEach(outs) { d in
+                Toggle(state.sound.name(d.uid), isOn: Binding(get: { state.sound.deviceSettings(d.uid).prepareProcessing },
+                                                               set: { state.sound.setPrepareProcessing(d.uid, $0) }))
+            }
+            if !state.sound.canProcess { Text("Needs System Audio Recording (Settings › Permissions).").font(.caption).foregroundStyle(.orange) }
+            if let hint = state.sound.prepareHint { Text(hint).font(.caption).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true) }
+        }
     }
 }
 
@@ -283,8 +375,13 @@ struct SoundPage: View {
     var body: some View {
         SettingsGroup(title: "Several speakers", footer: "Bluetooth and AirPlay speakers play later than wired ones. Lining up delays the faster speakers to match (it can't make a slow one faster). Needs System Audio Recording.") {
             Toggle("Line up speakers automatically", isOn: Binding(get: { state.sound.settings.autoAlign }, set: { state.sound.settings.autoAlign = $0; state.sound.applyRouting() }))
-            Toggle("Play alert sounds through the selected speaker", isOn: $state.soundSettings.alertsFollowOutput)
+            if let note = state.sound.alignmentNote { Text(note).font(.caption).foregroundStyle(.secondary) }
+            Picker("Speaker layout", selection: Binding(get: { state.sound.settings.layout }, set: { state.sound.setLayout($0) })) {
+                ForEach(SpeakerLayout.allCases) { Text($0.title).tag($0) }
+            }
+            Toggle("List outputs that aren't connected", isOn: $state.soundSettings.showOfflineOutputs)
         }
+        AlertSoundSettings()
         SettingsGroup(title: "Apps") {
             Toggle("Keep apps listed when they stop playing", isOn: $state.soundSettings.keepIdleApps)
             Button("Reset All Apps to Normal") { state.sound.resetAllApps() }
@@ -292,8 +389,39 @@ struct SoundPage: View {
         }
         SettingsGroup(title: "Bluetooth headphones", footer: "While a Bluetooth headset's microphone is in use, macOS drops its sound to mono call quality. This keeps the microphone on a built-in or wired one instead.") {
             Toggle("Keep headphones in high quality (use the built-in microphone)", isOn: $state.soundSettings.keepHeadphonesHQ)
+            BluetoothLockConflictNote()
         }
         PlaybackSettings()
+    }
+}
+
+/// Alert sounds and sound effects (B-20).
+struct AlertSoundSettings: View {
+    @EnvironmentObject var state: AppState
+    var body: some View {
+        let s = state.sound
+        let choices = s.outputs.map(\.uid) + (s.settings.alertOutput.map { s.isConnected($0) ? [] : [$0] } ?? [])
+        SettingsGroup(title: "Alert sounds and sound effects", footer: "macOS plays alerts, notifications and interface sounds on their own output, at their own volume.") {
+            Picker("Play on", selection: Binding(get: { s.alertTarget }, set: { s.setAlertTarget($0) })) {
+                Text("The selected speaker").tag(AlertTarget.followSound)
+                Text("macOS's choice").tag(AlertTarget.system)
+                Divider()
+                ForEach(choices, id: \.self) { uid in
+                    Text(s.isConnected(uid) ? s.name(uid) : "\(s.name(uid)) (Offline output)").tag(AlertTarget.device(uid))
+                }
+            }
+            if let d = s.alertDevice, s.alertTarget == .system { Text("Now: \(s.name(d))").font(.caption).foregroundStyle(.secondary) }
+            if let v = s.alertVolume {
+                HStack {
+                    Text("Alert volume")
+                    Slider(value: Binding(get: { Double(v) }, set: { s.setAlertVolume(Float($0)) }), in: 0...1)
+                    Text("\(Int((v * 100).rounded()))%").monospacedDigit().frame(width: 40, alignment: .trailing)
+                }
+            } else {
+                Text("macOS's alert volume can't be read here.").font(.caption).foregroundStyle(.secondary)
+            }
+        }
+        .onAppear { s.refreshAlertVolume() }
     }
 }
 
@@ -304,13 +432,29 @@ struct GuardPage: View {
         SettingsGroup(title: "Keep my choices", footer: "When macOS or another app (a video call, a newly connected headset) changes these, Device Guard puts them back. Changes you make in this app become the new choice.") {
             Toggle("Lock output device", isOn: g.lockOutput)
             Toggle("Lock microphone", isOn: g.lockInput)
+            BluetoothLockConflictNote()
             Toggle("Lock volume", isOn: g.lockVolume)
         }
         SettingsGroup(title: "Output priority", footer: "With the output locked, the highest connected speaker in this list is used. Drag to reorder.") {
-            PriorityList(uids: g.priority, all: state.sound.outputs.map(\.uid))
+            PriorityList(uids: g.priority, all: state.sound.outputs.map(\.uid) + state.sound.offlineOutputs)
         }
         SettingsGroup(title: "Microphone priority") {
             PriorityList(uids: g.inputPriority, all: state.sound.inputs.map(\.uid))
+        }
+    }
+}
+
+/// G-06: Lock microphone on a Bluetooth headset mic can't work with "Keep headphones in high quality".
+struct BluetoothLockConflictNote: View {
+    @EnvironmentObject var state: AppState
+    var body: some View {
+        if let uid = state.sound.bluetoothLockConflict {
+            VStack(alignment: .leading, spacing: 6) {
+                Label("The locked microphone, \(state.sound.name(uid)), is a Bluetooth headset's. “Keep headphones in high quality” switches away from it, so Lock microphone can't keep it.",
+                      systemImage: "exclamationmark.triangle.fill")
+                    .foregroundStyle(.orange).font(.callout).fixedSize(horizontal: false, vertical: true)
+                Button("Turn Off “Keep Headphones in High Quality”") { state.sound.resolveBluetoothLockConflict() }
+            }
         }
     }
 }
@@ -329,7 +473,7 @@ struct PriorityList: View {
                 HStack {
                     Image(systemName: "line.3.horizontal").foregroundStyle(.tertiary)
                     Text(state.sound.name(uid)).foregroundStyle(state.sound.isConnected(uid) ? .primary : .secondary)
-                    if !state.sound.isConnected(uid) { Text("not connected").font(.caption).foregroundStyle(.tertiary) }
+                    if !state.sound.isConnected(uid) { Text("(Offline output)").font(.caption).foregroundStyle(.tertiary) }
                     Spacer()
                     Button { uids.removeAll { $0 == uid } } label: { Image(systemName: "minus.circle") }.buttonStyle(.plain)
                 }
@@ -338,6 +482,7 @@ struct PriorityList: View {
         }
         .frame(height: CGFloat(max(1, uids.count)) * 28 + 10)
         }
+        if let off = state.sound.offlineSummary(uids) { Text(off).font(.caption).foregroundStyle(.secondary) }
         if !missing.isEmpty {
             Menu("Add") { ForEach(missing, id: \.self) { uid in Button(state.sound.name(uid)) { uids.append(uid) } } }.fixedSize()
         }
@@ -357,13 +502,14 @@ struct PermissionsPage: View {
                 Button("Open System Settings") { NSWorkspace.shared.open(AudioCapturePermission.settingsURL) }
             }
         }
-        SettingsGroup(title: "Accessibility", footer: "Used for the volume and brightness keys. Without it, the keys work the normal macOS way. Shortcuts you set in Settings › Shortcuts don't need it.") {
+        SettingsGroup(title: "Accessibility", footer: "Used for the volume and brightness keys in Full Compatibility mode (Settings › Shortcuts). Without it, choose “No Permission Needed” there, or the keys work the normal macOS way. Shortcuts you set in Settings › Shortcuts don't need it.") {
             status(MediaKeys.trusted, MediaKeys.trusted ? "Allowed" : "Not allowed")
             HStack {
                 Button("Ask") { MediaKeys.requestAccess() }
                 Button("Open System Settings") { NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")!) }
             }
         }
+        NotificationPermissionSettings()
         SettingsGroup(title: "Automation", footer: "Used to show and control what Music and Spotify are playing, and to pause them for calls. macOS asks the first time.") {
             Text("Asked per app when needed.").foregroundStyle(.secondary)
         }
@@ -393,17 +539,25 @@ struct AboutPage: View {
             HStack {
                 if !Brand.homePage.isEmpty { Button("Website") { NSWorkspace.shared.open(URL(string: Brand.homePage)!) } }
                 Button("Copy Version") { NSPasteboard.general.clearContents(); NSPasteboard.general.setString("\(Brand.name) \(Brand.version), macOS \(ProcessInfo.processInfo.operatingSystemVersionString)", forType: .string) }
-                Button("Export Diagnostics…") { Diagnostics.export(state: state) }
             }
-            if Diagnostics.enabled { Text("Diagnostics mode is on: device and routing events are logged (never sound).").font(.caption).foregroundStyle(.orange) }
         }
+        DiagnosticModeSettings()
         SettingsGroup(title: "Credits and licences") {
+            HStack(spacing: 8) {
+                if let logo = CorrectionBrowser.logo { Image(nsImage: logo).resizable().aspectRatio(contentMode: .fit).frame(width: 26, height: 26) }
+                Text("Headphone corrections: \(CorrectionBrowser.catalogueLine).").font(.caption).fixedSize(horizontal: false, vertical: true)
+                Link("OPRA", destination: URL(string: "https://github.com/opra-project/OPRA")!).font(.caption)
+            }
             ScrollView { Text(notices).font(.system(size: 10, design: .monospaced)).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading) }
                 .frame(height: 160)
         }
         .onAppear {
-            notices = (Bundle.main.url(forResource: "ThirdPartyNotices", withExtension: "txt")).flatMap { try? String(contentsOf: $0) }
+            let code = (Bundle.main.url(forResource: "ThirdPartyNotices", withExtension: "txt")).flatMap { try? String(contentsOf: $0) }
                 ?? "Display control builds on Crisp (MIT licence) by Didrik Galteland, which began as a fork of FreeDisplay (MIT) by huberdf."
+            // The headphone correction catalogue (D-03): OPRA, CC BY-SA 4.0.
+            let opra = Bundle.main.url(forResource: "NOTICE", withExtension: "txt", subdirectory: "OPRA").flatMap { try? String(contentsOf: $0) }
+                ?? "Headphone correction presets: OPRA (https://github.com/opra-project/OPRA), CC BY-SA 4.0. Each preset is credited to its creator."
+            notices = opra + "\n\n" + code
         }
     }
 
@@ -413,6 +567,6 @@ struct AboutPage: View {
         clicks = clicks.filter { now.timeIntervalSince($0) < 2 * Double(clicks.count + 1) }
         if let last = clicks.last, now.timeIntervalSince(last) > 2 { clicks = [] }
         clicks.append(now)
-        if clicks.count >= 10 { clicks = []; Diagnostics.enabled.toggle() }
+        if clicks.count >= 10 { clicks = []; state.diagnostics.toggle() }
     }
 }

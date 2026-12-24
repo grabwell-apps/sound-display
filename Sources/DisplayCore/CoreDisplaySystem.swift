@@ -27,6 +27,8 @@ public final class CoreDisplaySystem: DisplaySystem {
     private static let nativeSteps = 10_000.0
 
     private let gamma = GammaController()
+    /// Displays asked for brightness above 100%, and how (main thread only).
+    private var requestedUpscale: [CGDirectDisplayID: UpscaleTechnique] = [:]
     private let virtuals = VirtualDisplays()
     /// Created on the main thread when first needed.
     private var overlays: EDROverlays?
@@ -104,7 +106,8 @@ public final class CoreDisplaySystem: DisplaySystem {
                 hasVolume: probe?.volume != nil, maxUpscale: DisplayReaders.maxUpscale(id),
                 modes: modes.all, currentMode: modes.current,
                 canDisconnect: canDisconnect(id, isVirtual: isVirtual, isOurVirtual: virtuals.isOurs(id),
-                                             activeCount: active.count, physicalCount: physicalCount))
+                                             activeCount: active.count, physicalCount: physicalCount),
+                bounds: CGDisplayBounds(id))
         }
     }
 
@@ -277,6 +280,7 @@ public final class CoreDisplaySystem: DisplaySystem {
 
     public func setUpscale(_ id: CGDirectDisplayID, _ factor: Double, technique: UpscaleTechnique) {
         let f = factor.isFinite ? max(1, min(16, factor)) : 1
+        requestedUpscale[id] = f > 1.001 ? technique : nil
         switch technique {
         case .gamma:
             onMain { $0.remove(id) }
@@ -285,6 +289,21 @@ public final class CoreDisplaySystem: DisplaySystem {
             if gamma.state(id).upscale != 1 { gamma.update(id) { $0.upscale = 1 } }
             onMain { $0.setFactor(f, for: id) }
         }
+    }
+
+    /// Q-20 / Q-21. Unavailable: the screen isn't listed (yet), or Metal is missing, or the Metal overlay that was
+    /// asked for couldn't be made. Waiting for EDR: the screen reports no extended range right now (after wake or
+    /// reconnect, or an external monitor with HDR off), or the overlay is up but macOS hasn't switched the screen
+    /// into its extended range yet (its current headroom is still 1).
+    public func upscaleReadiness(_ id: CGDirectDisplayID, technique: UpscaleTechnique) -> UpscaleReadiness {
+        guard Thread.isMainThread, let screen = DisplayReaders.screen(id) else { return .unavailable }
+        if technique == .metal, !EDROverlays.metalAvailable { return .unavailable }
+        guard screen.maximumPotentialExtendedDynamicRangeColorComponentValue > 1.05 else { return .waitingForEDR }
+        if technique == .metal, requestedUpscale[id] == .metal {
+            guard MainActor.assumeIsolated({ overlays?.activeIDs.contains(id) ?? false }) else { return .unavailable }
+            if screen.maximumExtendedDynamicRangeColorComponentValue <= 1.01 { return .waitingForEDR }
+        }
+        return .ready
     }
 
     /// Runs `work` with the overlay manager on the main thread (now, if already there).
@@ -354,6 +373,14 @@ public final class CoreDisplaySystem: DisplaySystem {
         guard active.contains(id) else { return false }
         if CGDisplayIsMain(id) != 0 { return true }
         return DisplayConfigurator.setMain(id, among: active)
+    }
+
+    /// The main display stays at (0, 0); moving it would move every other display instead.
+    @discardableResult
+    public func setOrigin(_ id: CGDirectDisplayID, _ origin: CGPoint) -> Bool {
+        guard DisplayReaders.activeDisplays().contains(id), CGDisplayIsMain(id) == 0,
+              origin.x.isFinite, origin.y.isFinite else { return false }
+        return DisplayConfigurator.setOrigin(id, x: Int32(origin.x.rounded()), y: Int32(origin.y.rounded()))
     }
 
     // MARK: - Disconnect / reconnect

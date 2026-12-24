@@ -6,69 +6,142 @@ import AppModel
 import SoundCore
 
 /// Edits the effect chain of one speaker or one app: equaliser, headphone correction, balance, Audio Units.
-/// Effects run in order, top to bottom; each can be switched off, moved or removed.
+/// Effects run in order, top to bottom; each can be switched off, moved or removed. The headphone catalogue and the
+/// plug-in list open in place of the chain (the editor itself sits in a popover).
 struct EffectsEditor: View {
     @EnvironmentObject var state: AppState
     let target: SoundModel.EffectTarget
     @State private var selected: UUID?
-    @State private var error: String?
+    @State private var message: String?
+    @State private var page = Page.chain
+
+    enum Page { case chain, catalogue, plugins }
 
     var chain: EffectChain { state.sound.effects(target) }
     func save(_ c: EffectChain) { state.sound.setEffects(target, c) }
+    var isOutput: Bool { if case .output = target { return true } else { return false } }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            HStack {
-                Text("Effects: \(state.sound.targetName(target))").font(.headline)
-                Spacer()
-                AddEffectMenu(target: target) { slot in var c = chain; c.slots.append(slot); save(c); selected = slot.id }
-            }
-            if chain.slots.isEmpty {
-                Text("No effects yet. Add an equaliser, a headphone correction profile, balance or an Audio Unit plug-in.")
-                    .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-            }
-            ForEach(Array(chain.slots.enumerated()), id: \.element.id) { i, slot in
-                VStack(alignment: .leading, spacing: 6) {
-                    HStack(spacing: 6) {
-                        Toggle("", isOn: Binding(get: { !slot.bypass }, set: { on in var c = chain; c.slots[i].bypass = !on; save(c) }))
-                            .toggleStyle(.switch).controlSize(.mini).labelsHidden().help(slot.bypass ? "Turn on" : "Turn off")
-                        Button { selected = selected == slot.id ? nil : slot.id } label: {
-                            Text(slot.effect.title).font(.system(size: 12, weight: .medium)).frame(maxWidth: .infinity, alignment: .leading)
-                        }.buttonStyle(.plain)
-                        IconButton(symbol: "arrow.up", help: "Move up") { guard i > 0 else { return }; var c = chain; c.slots.swapAt(i, i - 1); save(c) }
-                        IconButton(symbol: "arrow.down", help: "Move down") { guard i + 1 < chain.slots.count else { return }; var c = chain; c.slots.swapAt(i, i + 1); save(c) }
-                        IconButton(symbol: "trash", help: "Remove") { var c = chain; c.slots.remove(at: i); save(c) }
-                    }
-                    if selected == slot.id { SlotEditor(target: target, index: i) }
+            switch page {
+            case .chain: chainView
+            case .catalogue:
+                if case .output(let uid) = target {
+                    CorrectionBrowser(uid: uid) { page = .chain }
                 }
-                .padding(8)
-                .background(RoundedRectangle(cornerRadius: 8).fill(Color.primary.opacity(0.05)))
-            }
-            if case .output = target {
-                Text("Signal path: app → app effects → app volume → speaker effects → delay → speaker.").font(.caption2).foregroundStyle(.tertiary)
+            case .plugins:
+                PluginPicker(back: { page = .chain }) { ref in
+                    var c = chain; let slot = EffectSlot(.unit(ref)); c.slots.append(slot); save(c); selected = slot.id; page = .chain
+                }
             }
         }
         .padding(14)
         .frame(width: 380)
+    }
+
+    @ViewBuilder var chainView: some View {
+        HStack {
+            Text("Effects: \(state.sound.targetName(target))").font(.headline)
+            Spacer()
+            if chain.hasUnits {
+                Menu {
+                    Button(chain.unitsBypassed ? "Stop Bypassing Plug-ins" : "Bypass All Plug-ins") {
+                        state.sound.setUnitsBypassed(target, !chain.unitsBypassed)
+                    }
+                } label: { Image(systemName: "ellipsis.circle") }
+                .menuStyle(.borderlessButton).fixedSize().help("Plug-in options")
+            }
+            AddEffectMenu(target: target, browse: { page = .catalogue }, plugins: { page = .plugins }) { slot in
+                var c = chain; c.slots.append(slot); save(c); selected = slot.id
+            }
+        }
+        if chain.slots.isEmpty {
+            Text(isOutput ? "No effects yet. Add an equaliser, a headphone correction, balance or an Audio Unit plug-in."
+                          : "No effects yet. Add an equaliser, balance or an Audio Unit plug-in.")
+                .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+        }
+        if chain.unitsBypassed {
+            Label("All plug-ins are bypassed. They can still be edited.", systemImage: "pause.circle")
+                .font(.caption).foregroundStyle(.orange)
+        }
+        ForEach(Array(chain.slots.enumerated()), id: \.element.id) { i, slot in
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 6) {
+                    Toggle("", isOn: Binding(get: { !slot.bypass }, set: { on in var c = chain; c.slots[i].bypass = !on; save(c) }))
+                        .toggleStyle(.switch).controlSize(.mini).labelsHidden().help(slot.bypass ? "Turn on" : "Turn off")
+                    Button { selected = selected == slot.id ? nil : slot.id } label: {
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text(slot.effect.title).font(.system(size: 12, weight: .medium))
+                            if let sub = subtitle(slot) { Text(sub).font(.caption2).foregroundStyle(.secondary) }
+                        }.frame(maxWidth: .infinity, alignment: .leading)
+                    }.buttonStyle(.plain)
+                    IconButton(symbol: "arrow.up", help: "Move up") { guard i > 0 else { return }; var c = chain; c.slots.swapAt(i, i - 1); save(c) }
+                    IconButton(symbol: "arrow.down", help: "Move down") { guard i + 1 < chain.slots.count else { return }; var c = chain; c.slots.swapAt(i, i + 1); save(c) }
+                    Menu {
+                        Button("Restore Added Settings") { message = state.sound.restoreAddedSettings(target, slot: slot.id) }
+                        Divider()
+                        Button("Remove") { var c = chain; c.slots.remove(at: i); save(c) }
+                    } label: { Image(systemName: "ellipsis") }
+                    .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().help("More")
+                }
+                if selected == slot.id { SlotEditor(target: target, index: i, message: $message, browse: { page = .catalogue }) }
+            }
+            .padding(8)
+            .background(RoundedRectangle(cornerRadius: 8).fill(Color.primary.opacity(0.05)))
+        }
+        if let message {
+            HStack(alignment: .top) {
+                Text(message).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                Spacer()
+                IconButton(symbol: "xmark", help: "Dismiss") { self.message = nil }
+            }
+        }
+        if case .output(let uid) = target {
+            Toggle("Prepare Audio Processing", isOn: Binding(get: { state.sound.deviceSettings(uid).prepareProcessing },
+                                                             set: { state.sound.setPrepareProcessing(uid, $0) }))
+                .controlSize(.small)
+                .help("Keeps this output ready, so turning effects on or adding it to a group causes no short gap. Adds a little latency.")
+            Text("Signal path: app → app effects → app volume → speaker effects → delay → speaker.").font(.caption2).foregroundStyle(.tertiary)
+        }
+        if let hint = state.sound.prepareHint {
+            Text(hint).font(.caption2).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    /// "Bypassed · Editable", "instance 2 of 3", or a correction's creator.
+    func subtitle(_ slot: EffectSlot) -> String? {
+        var parts: [String] = []
+        switch slot.effect {
+        case .unit(let ref):
+            if chain.unitsBypassed { parts.append("Bypassed · Editable") }
+            if let n = state.sound.unitInstance(target, slot: slot.id) { parts.append("instance \(n.number) of \(n.count)") }
+            if let p = ref.preset { parts.append(p) }
+        case .correction(_, _, _, let src):
+            if let src { parts.append("by \(src.creator)") }
+        default: break
+        }
+        return parts.isEmpty ? nil : parts.joined(separator: " · ")
     }
 }
 
 struct AddEffectMenu: View {
     @EnvironmentObject var state: AppState
     let target: SoundModel.EffectTarget
+    let browse: () -> Void
+    let plugins: () -> Void
     let add: (EffectSlot) -> Void
     var body: some View {
         Menu("Add") {
             Button("Equalizer") { add(EffectSlot(EffectChain.defaultEqualizer)) }
-            Button("Headphone Correction from File…") {
-                if let r = importProfile() { add(EffectSlot(.correction(name: r.0, bands: r.1.bands, preampDb: r.1.preampDb))) }
+            if case .output(let uid) = target {
+                // Headphone correction is for outputs only, one per output.
+                Button("Headphone Correction…") { browse() }
+                Button("Headphone Correction from File…") {
+                    if let r = importProfile() { state.sound.applyCorrection(.correction(name: r.0, bands: r.1.bands, preampDb: r.1.preampDb), to: uid) }
+                }
             }
             Button("Balance") { add(EffectSlot(.balance(0))) }
-            Menu("Audio Unit") {
-                let units = AudioUnitCatalog.effects()
-                if units.isEmpty { Text("No Audio Unit effects installed") }
-                ForEach(units, id: \.name) { u in Button(u.name) { add(EffectSlot(.unit(u))) } }
-            }
+            Button("Audio Unit…") { plugins() }
         }
         .fixedSize()
     }
@@ -98,17 +171,57 @@ func alertUser(_ text: String) {
 }
 
 enum AudioUnitCatalog {
-    static func effects() -> [UnitRef] {
+    static func effects() -> [UnitChoice] {
         let desc = AudioComponentDescription(componentType: kAudioUnitType_Effect, componentSubType: 0, componentManufacturer: 0,
                                              componentFlags: 0, componentFlagsMask: 0)
         return AVAudioUnitComponentManager.shared().components(matching: desc)
             .filter { $0.audioComponentDescription.componentType == kAudioUnitType_Effect }
             .map { c in
                 let d = c.audioComponentDescription
-                return UnitRef(type: d.componentType, subtype: d.componentSubType, manufacturer: d.componentManufacturer,
-                               name: "\(c.manufacturerName): \(c.name)")
+                return UnitChoice(ref: UnitRef(type: d.componentType, subtype: d.componentSubType, manufacturer: d.componentManufacturer,
+                                               name: "\(c.manufacturerName): \(c.name)"),
+                                  name: c.name, manufacturer: c.manufacturerName)
             }
-            .sorted { $0.name < $1.name }
+            .sorted { $0.ref.name.localizedCaseInsensitiveCompare($1.ref.name) == .orderedAscending }
+    }
+}
+
+/// Add Effect › Audio Unit: installed plug-ins, searchable by name or manufacturer (D-13).
+struct PluginPicker: View {
+    let back: () -> Void
+    let pick: (UnitRef) -> Void
+    @State private var all: [UnitChoice] = []
+    @State private var search = ""
+    @State private var showHelp = false
+
+    var body: some View {
+        HStack {
+            IconButton(symbol: "chevron.left", help: "Back to the effects") { back() }
+            Text("Add an Audio Unit").font(.headline)
+            Spacer()
+        }
+        TextField("Search by name or manufacturer", text: $search).textFieldStyle(.roundedBorder)
+            .onAppear { if all.isEmpty { all = AudioUnitCatalog.effects() } }
+        let list = all.matching(search)
+        ScrollView {
+            LazyVStack(alignment: .leading, spacing: 2) {
+                if list.isEmpty { Text(all.isEmpty ? "No Audio Unit effects installed." : "No matching audio effects.").foregroundStyle(.secondary).padding(.vertical, 6) }
+                ForEach(list, id: \.ref.name) { c in
+                    Button { pick(c.ref) } label: {
+                        HStack {
+                            Text(c.name)
+                            Spacer()
+                            Text(c.manufacturer).foregroundStyle(.secondary)
+                        }.contentShape(Rectangle()).padding(.vertical, 3)
+                    }.buttonStyle(.plain)
+                }
+            }
+        }.frame(height: 220)
+        Button("How do I add third-party plug-ins?") { showHelp.toggle() }.buttonStyle(.link).font(.caption)
+        if showHelp {
+            Text("Install the plug-in's Audio Unit (AU) version with its maker's installer; it goes to /Library/Audio/Plug-Ins/Components. Plug-ins that come inside an app appear after that app has been opened once. Then open this list again. Each plug-in keeps its own licence.")
+                .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+        }
     }
 }
 
@@ -116,6 +229,8 @@ struct SlotEditor: View {
     @EnvironmentObject var state: AppState
     let target: SoundModel.EffectTarget
     let index: Int
+    @Binding var message: String?
+    let browse: () -> Void
     var body: some View {
         let chain = state.sound.effects(target)
         if index < chain.slots.count {
@@ -123,16 +238,20 @@ struct SlotEditor: View {
             switch slot.effect {
             case .equalizer(let bands, let pre):
                 EQEditor(bands: bands, preamp: pre, editable: true) { b, p in update(.equalizer(bands: b, preampDb: p)) }
-            case .correction(let name, let bands, let pre):
+            case .correction(_, let bands, let pre, let src):
                 VStack(alignment: .leading, spacing: 6) {
                     EQEditor(bands: bands, preamp: pre, editable: false) { _, _ in }
+                    if let src { CorrectionCredit(source: src) }
                     HStack {
                         Text("\(bands.count) filters, preamp \(String(format: "%.1f", pre)) dB").font(.caption).foregroundStyle(.secondary)
                         Spacer()
-                        Button("Replace…") { if let r = importProfile() { update(.correction(name: r.0, bands: r.1.bands, preampDb: r.1.preampDb)) } }
-                            .controlSize(.small)
+                        if case .output(let uid) = target {
+                            Button("Change…") { browse() }.controlSize(.small)
+                            Button("From File…") {
+                                if let r = importProfile() { state.sound.applyCorrection(.correction(name: r.0, bands: r.1.bands, preampDb: r.1.preampDb), to: uid) }
+                            }.controlSize(.small)
+                        }
                     }
-                    let _ = name
                 }
             case .balance(let b):
                 HStack {
@@ -141,14 +260,7 @@ struct SlotEditor: View {
                     Text("R").font(.caption)
                 }
             case .unit(let ref):
-                HStack {
-                    Text(ref.state == nil ? "Default settings" : "Saved settings").font(.caption).foregroundStyle(.secondary)
-                    Spacer()
-                    Button("Open Plug-in Window") { AudioUnitWindows.open(slot: slot.id, ref: ref, state: state, target: target) }
-                        .controlSize(.small)
-                        .disabled(state.sound.mode != .engine)
-                        .help(state.sound.mode != .engine ? "The plug-in runs while the sound engine is on" : "Show the plug-in's own controls")
-                }
+                UnitSlotControls(target: target, slot: slot, ref: ref, message: $message)
             }
         }
     }
@@ -158,6 +270,73 @@ struct SlotEditor: View {
         guard index < c.slots.count else { return }
         c.slots[index].effect = e
         state.sound.setEffects(target, c)
+    }
+}
+
+/// A plug-in's preset menu, instance number and window button (D-13).
+struct UnitSlotControls: View {
+    @EnvironmentObject var state: AppState
+    let target: SoundModel.EffectTarget
+    let slot: EffectSlot
+    let ref: UnitRef
+    @Binding var message: String?
+
+    var body: some View {
+        let running = state.sound.mode == .engine && (state.sound.units?.isLoaded(slot: slot.id) ?? false)
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                UnitPresetMenu(target: target, slot: slot.id, current: ref.preset, message: $message).disabled(!running)
+                Spacer()
+                Button("Open Plug-in Window") { AudioUnitWindows.open(slot: slot.id, ref: ref, state: state, target: target) }
+                    .controlSize(.small)
+                    .disabled(!running)
+            }
+            Text(running ? (ref.state == nil ? "Default settings" : "Saved settings")
+                         : "The plug-in runs while the sound engine is on.")
+                .font(.caption).foregroundStyle(.secondary)
+        }
+    }
+}
+
+/// "Plugin Presets": the plug-in's factory presets, then the user's own.
+struct UnitPresetMenu: View {
+    @EnvironmentObject var state: AppState
+    let target: SoundModel.EffectTarget
+    let slot: UUID
+    let current: String?
+    @Binding var message: String?
+
+    var body: some View {
+        Menu(current.map { "Preset: \($0)" } ?? "Plug-in Presets") {
+            let presets = state.sound.unitPresets(slot: slot)
+            if presets.isEmpty { Text("This plug-in has no presets") }
+            let factory = presets.filter(\.isFactory), user = presets.filter { !$0.isFactory }
+            ForEach(factory) { p in Button(p.name) { message = state.sound.chooseUnitPreset(target, slot: slot, p) } }
+            if !factory.isEmpty && !user.isEmpty { Divider() }
+            ForEach(user) { p in Button(p.name) { message = state.sound.chooseUnitPreset(target, slot: slot, p) } }
+        }
+        .controlSize(.small).fixedSize()
+    }
+}
+
+/// Credits a catalogue correction: its creator first, then the catalogue and its licence (D-03).
+struct CorrectionCredit: View {
+    let source: CorrectionSource
+    var body: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            HStack(spacing: 4) {
+                Text("Preset by \(source.creator)").font(.system(size: 12, weight: .semibold))
+                if let url = URL(string: source.link), !source.link.isEmpty {
+                    Link(destination: url) { Image(systemName: "arrow.up.right.square") }.help("The creator's page for this preset")
+                }
+            }
+            if !source.details.isEmpty { Text(source.details).font(.caption).foregroundStyle(.secondary) }
+            HStack(spacing: 4) {
+                Text("From").font(.caption2).foregroundStyle(.tertiary)
+                if let url = URL(string: source.catalogueURL) { Link(source.catalogue, destination: url).font(.caption2) }
+                Text("· \(source.license)").font(.caption2).foregroundStyle(.tertiary)
+            }
+        }
     }
 }
 

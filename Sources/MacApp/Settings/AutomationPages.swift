@@ -26,9 +26,38 @@ struct ShortcutsPage: View {
             }
             AddShortcutMenu()
         }
-        SettingsGroup(title: "Media keys", footer: "With Accessibility allowed, the keyboard's volume and brightness keys change the speakers and displays chosen in the panel and show the HUD. Without it they work the normal macOS way.") {
-            Label(MediaKeys.trusted ? "Allowed" : "Not allowed", systemImage: MediaKeys.trusted ? "checkmark.circle.fill" : "xmark.circle")
-                .foregroundStyle(MediaKeys.trusted ? .green : .orange)
+        if let t = (NSApp.delegate as? AppDelegate)?.keys?.takeover { KeyTakeoverSettings(takeover: t) }
+    }
+}
+
+/// Settings › Shortcuts › volume and brightness keys (J-14).
+struct KeyTakeoverSettings: View {
+    @EnvironmentObject var state: AppState
+    @ObservedObject var takeover: KeyTakeover
+    @State private var tick = 0
+
+    var body: some View {
+        let k = $state.automation.keys
+        let _ = tick
+        SettingsGroup(title: "Volume and brightness keys", footer: "The keyboard's keys change the speakers and displays chosen in the panel and show the HUD. “No Permission Needed” maps each keyboard's keys to spare F-keys (F13–F20) that this app listens for; macOS asks nothing. “Full Compatibility” reads the keys through Accessibility and suits every keyboard, also when another key-remapping tool is in the way. The keys go back to macOS while the screen is locked, the Mac sleeps or a shortcut is being recorded, and a key this app can't use right now stays with macOS.") {
+            Picker("Takeover mode", selection: k.mode) {
+                ForEach(KeyTakeoverMode.allCases) { Text($0.title).tag($0) }
+            }
+            Toggle("Volume Keys", isOn: k.volumeKeys)
+            Toggle("Brightness Keys", isOn: k.brightnessKeys)
+            ForEach(takeover.statusLines, id: \.self) { line in
+                let ok = line.hasSuffix("active")
+                Label(line, systemImage: ok ? "checkmark.circle.fill" : "info.circle")
+                    .foregroundStyle(ok ? Color.green : Color.secondary).font(.callout).fixedSize(horizontal: false, vertical: true)
+            }
+            HStack {
+                if takeover.suggestFullCompatibility {
+                    Button("Use Full Compatibility") { state.automation.keys.mode = .fullCompatibility }
+                }
+                if state.automation.keys.mode == .fullCompatibility && !EventTapKeys.trusted {
+                    Button("Allow Accessibility…") { MediaKeys.requestAccess(); tick += 1 }
+                }
+            }
         }
     }
 }
@@ -45,6 +74,8 @@ struct AddShortcutMenu: View {
                     Button("Volume down") { pending = ControlAction(.volumeDown) }
                     Button("Mute everything") { pending = ControlAction(.mute) }
                     Button("Mute the microphone") { pending = ControlAction(.micMute) }
+                    Button("Next input device") { pending = ControlAction(.nextInput) }
+                    Button("Previous input device") { pending = ControlAction(.previousInput) }
                 }
                 Section("Playing app") {
                     Button("Volume up") { pending = ControlAction(.frontUp) }
@@ -84,6 +115,8 @@ struct AddShortcutMenu: View {
                 Menu("Apply a preset") {
                     ForEach(state.presets.presets) { p in Button("\(p.emoji) \(p.name)") { pending = ControlAction(.preset, p.id.uuidString) } }
                 }
+                Button("Next preset") { pending = ControlAction(.nextPreset) }
+                Button("Previous preset") { pending = ControlAction(.previousPreset) }
                 Section("Music") {
                     Button("Play or pause") { pending = ControlAction(.playPause) }
                     Button("Next track") { pending = ControlAction(.nextTrack) }
@@ -130,6 +163,8 @@ struct ShortcutRecorder: View {
 
     func start() {
         recording = true; message = nil
+        // The volume and brightness keys go back to macOS while recording (Q-23), and any F-key they used is free.
+        (NSApp.delegate as? AppDelegate)?.keys?.recordingShortcut(true)
         monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { e in
             if e.keyCode == 53 { stop(); if combo == nil { onChange(nil) }; return nil }              // Esc
             if e.keyCode == 51 && e.modifierFlags.intersection(.deviceIndependentFlagsMask).isEmpty { stop(); onChange(nil); return nil } // Delete
@@ -141,6 +176,7 @@ struct ShortcutRecorder: View {
     }
 
     func stop() {
+        if recording { (NSApp.delegate as? AppDelegate)?.keys?.recordingShortcut(false) }
         recording = false
         if let m = monitor { NSEvent.removeMonitor(m); monitor = nil }
     }
@@ -332,6 +368,10 @@ struct MIDIControlRow: View {
         Menu("Apply a preset") {
             ForEach(state.presets.presets) { p in Button("\(p.emoji) \(p.name)") { set(.action(ControlAction(.preset, p.id.uuidString))) } }
         }
+        Button("Next preset") { set(.action(ControlAction(.nextPreset))) }
+        Button("Previous preset") { set(.action(ControlAction(.previousPreset))) }
+        Button("Next input device") { set(.action(ControlAction(.nextInput))) }
+        Button("Previous input device") { set(.action(ControlAction(.previousInput))) }
         Button("Play or pause") { set(.action(ControlAction(.playPause))) }
         Button("Next track") { set(.action(ControlAction(.nextTrack))) }
         Button("Previous track") { set(.action(ControlAction(.previousTrack))) }

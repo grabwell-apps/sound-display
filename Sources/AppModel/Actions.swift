@@ -13,6 +13,8 @@ public struct ControlAction: Hashable, Codable, Sendable, Identifiable {
         case displayUp, displayDown
         case preset, micMute
         case playPause, nextTrack, previousTrack
+        case nextInput, previousInput
+        case nextPreset, previousPreset
     }
     public var kind: Kind
     /// App bundle id, device uid, display uuid or preset id, for the kinds that need one.
@@ -56,6 +58,8 @@ public struct AutomationPrefs: Codable, Equatable, Sendable {
     public var localControl = false
     public var shortcuts: [ShortcutBinding] = []
     public var midi = MIDIPrefs()
+    /// How the volume and brightness keys are taken over (J-14).
+    public var keys = KeyTakeoverPrefs()
     public init() {}
 }
 
@@ -64,6 +68,7 @@ extension AutomationPrefs {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         self.init()
         localControl = c(.localControl, localControl); shortcuts = c(.shortcuts, shortcuts); midi = c(.midi, midi)
+        keys = c(.keys, keys)
     }
 }
 
@@ -101,13 +106,17 @@ extension AppState {
         case .playPause: return "Play or pause"
         case .nextTrack: return "Next track"
         case .previousTrack: return "Previous track"
+        case .nextInput: return "Next input device"
+        case .previousInput: return "Previous input device"
+        case .nextPreset: return "Next preset"
+        case .previousPreset: return "Previous preset"
         }
     }
 }
 
 extension CommandCenter {
     /// Runs a button-style action (a key press, a MIDI button). Returns what changed, for the HUD ("volume",
-    /// "brightness", "app:<id>", "input"), or nil.
+    /// "brightness", "app:<id>", "input", "preset"), or nil.
     @discardableResult
     public func perform(_ a: ControlAction, fine: Bool = false) -> String? {
         let s = state.sound, d = state.display
@@ -132,7 +141,7 @@ extension CommandCenter {
         case .deviceMute: s.setMuted(t, !s.isMuted(t)); return "volume"
         case .brightnessUp, .brightnessDown:
             guard d.keysCanAdjust else { return nil }
-            d.nudgeGroup(up: a.kind == .brightnessUp, fine: fine); return "brightness"
+            d.nudgeKeys(up: a.kind == .brightnessUp, fine: fine); return "brightness"
         case .displayUp, .displayDown:
             guard d.display(t) != nil else { return nil }
             d.nudge(t, up: a.kind == .displayUp, fine: fine); return "brightness"
@@ -147,6 +156,12 @@ extension CommandCenter {
         case .playPause: state.playback.command(.playPause); return nil
         case .nextTrack: state.playback.command(.next); return nil
         case .previousTrack: state.playback.command(.previous); return nil
+        case .nextInput, .previousInput:
+            return s.stepInput(forward: a.kind == .nextInput) == nil ? nil : "input"
+        case .nextPreset, .previousPreset:
+            guard let p = state.presets.stepTarget(forward: a.kind == .nextPreset), let r = state.presets.apply(p.id) else { return nil }
+            if r.isPartial { s.notice = "\(p.name) applied; some members aren't connected." }
+            return "preset"
         }
     }
 }

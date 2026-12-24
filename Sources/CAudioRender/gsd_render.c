@@ -7,6 +7,7 @@ gsd_engine *gsd_engine_create(double sampleRate) {
     gsd_engine *e = calloc(1, sizeof(gsd_engine));
     if (!e) return NULL;
     e->sampleRate = sampleRate > 0 ? sampleRate : 48000;
+    e->testOutput = -1;
     return e;
 }
 
@@ -23,6 +24,40 @@ void gsd_output_alloc_delay(gsd_engine *e, int index, double seconds) {
     o->capacity = (int32_t)(seconds * e->sampleRate) + GSD_MAX_FRAMES + 1;
     o->delayBuffer = calloc((size_t)o->capacity * 2, sizeof(float));
     o->writePos = 0;
+    // Second-order Butterworth low-pass for the subwoofer role.
+    double w = 2.0 * M_PI * GSD_SUB_HZ / e->sampleRate, cw = cos(w), alpha = sin(w) / (2.0 * M_SQRT1_2);
+    double a0 = 1.0 + alpha;
+    o->sub.b0 = (float)((1.0 - cw) / 2.0 / a0);
+    o->sub.b1 = (float)((1.0 - cw) / a0);
+    o->sub.b2 = o->sub.b0;
+    o->sub.a1 = (float)(-2.0 * cw / a0);
+    o->sub.a2 = (float)((1.0 - alpha) / a0);
+    o->subZ[0] = o->subZ[1] = 0;
+}
+
+/// Makes the signal a speaker plays for its role, on both of its channels.
+static void apply_role(gsd_output *out, float *l, float *r, uint32_t n) {
+    switch (out->role) {
+        case 1: case 4: memcpy(r, l, n * sizeof(float)); break;            // left side
+        case 2: case 5: memcpy(l, r, n * sizeof(float)); break;            // right side
+        case 3: for (uint32_t i = 0; i < n; i++) { float m = 0.5f * (l[i] + r[i]); l[i] = m; r[i] = m; } break;
+        case 6: {
+            gsd_coefs c = out->sub;
+            float z1 = out->subZ[0], z2 = out->subZ[1];
+            for (uint32_t i = 0; i < n; i++) {
+                float in = 0.5f * (l[i] + r[i]);
+                float y = c.b0 * in + z1;
+                z1 = c.b1 * in - c.a1 * y + z2;
+                z2 = c.b2 * in - c.a2 * y;
+                l[i] = y; r[i] = y;
+            }
+            if (!isfinite(z1) || fabsf(z1) < 1e-25f) z1 = 0;
+            if (!isfinite(z2) || fabsf(z2) < 1e-25f) z2 = 0;
+            out->subZ[0] = z1; out->subZ[1] = z2;
+            break;
+        }
+        default: break;
+    }
 }
 
 void gsd_stage_set_biquads(gsd_stage *s, const gsd_coefs *coefs, int count, float preamp) {
@@ -163,6 +198,8 @@ void gsd_engine_render(gsd_engine *e, const AudioBufferList *input, AudioBufferL
     for (uint32_t b = 0; b < output->mNumberBuffers; b++)
         if (output->mBuffers[b].mData) memset(output->mBuffers[b].mData, 0, output->mBuffers[b].mDataByteSize);
     if (frames > GSD_MAX_FRAMES) frames = GSD_MAX_FRAMES;
+    e->renders++;
+    if (e->inputsNeeded > 0 && (!input || (int32_t)input->mNumberBuffers < e->inputsNeeded)) e->starved++;
     int outs = e->outputCount < GSD_MAX_OUTPUTS ? e->outputCount : GSD_MAX_OUTPUTS;
     for (int o = 0; o < outs; o++) {
         memset(e->busL[o], 0, frames * sizeof(float));
@@ -198,8 +235,8 @@ void gsd_engine_render(gsd_engine *e, const AudioBufferList *input, AudioBufferL
         balance(l, r, frames, out->balance);
         ramp(l, r, frames, &out->current, out->muted ? 0.0f : out->gain);
         for (uint32_t i = 0; i < frames; i++) { l[i] = soft_limit(l[i]); r[i] = soft_limit(r[i]); }
-        if (out->role == 1) memcpy(r, l, frames * sizeof(float));          // left speaker of a pair: left channel on both
-        else if (out->role == 2) memcpy(l, r, frames * sizeof(float));     // right speaker: right channel on both
+        apply_role(out, l, r, frames);
+        if (out->swap) { float *t = l; l = r; r = t; }
         // Delay line: write now, read `delayFrames` back.
         if (out->delayBuffer && out->capacity > 0) {
             int32_t cap = out->capacity, d = out->delayFrames;
@@ -214,6 +251,22 @@ void gsd_engine_render(gsd_engine *e, const AudioBufferList *input, AudioBufferL
                 if (++w >= cap) w = 0;
             }
             out->writePos = w;
+        }
+        // Channel test: a quiet tone instead of the sound, on the chosen side (swapped like the sound is).
+        if (o == e->testOutput) {
+            int side = e->testSide;
+            if (out->swap && side != 3) side = side == 1 ? 2 : 1;
+            double step = 2.0 * M_PI * GSD_TEST_HZ / e->sampleRate;
+            float env = e->testEnvelope;
+            for (uint32_t i = 0; i < frames; i++) {
+                if (env < 1.0f) env += 1.0f / 480.0f;    // ~10 ms fade-in, no click
+                float v = GSD_TEST_LEVEL * (env < 1.0f ? env : 1.0f) * (float)sin(e->testPhase);
+                e->testPhase += step;
+                if (e->testPhase > 2.0 * M_PI) e->testPhase -= 2.0 * M_PI;
+                l[i] = (side & 1) ? v : 0;
+                r[i] = (side & 2) ? v : 0;
+            }
+            e->testEnvelope = env;
         }
         out->peakL = meter(out->peakL, l, frames);
         out->peakR = meter(out->peakR, r, frames);

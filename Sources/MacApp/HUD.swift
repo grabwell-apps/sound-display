@@ -10,6 +10,8 @@ struct HUDRow: Identifiable, Equatable {
     var level: Double
     var maxLevel: Double = 1
     var muted = false
+    /// Name only, no level bar (the preset hint, H-08).
+    var showsLevel = true
 }
 
 @MainActor
@@ -56,15 +58,17 @@ final class HUDController {
 
     func showBrightness() {
         let m = state.display
-        let group = m.activeGroup
-        let level = m.groupLevel
+        // F-14: "individually" moved one display; show that one.
+        let group = m.prefs.adjustment == .individually ? m.keyTargets : m.activeGroup
+        let level = m.prefs.adjustment == .individually ? m.keysLevel : m.groupLevel
         model.headline = HUDRow(id: "brightness", symbol: level < 0.5 ? "sun.min.fill" : "sun.max.fill",
                                 title: group.count == 1 ? m.name(group[0]) : "\(group.count) Displays", level: level)
         model.rows = state.ui.hudDetail && group.count > 1 ? group.prefix(4).map { uuid in
             HUDRow(id: uuid, symbol: m.display(uuid)?.isBuiltIn == true ? "laptopcomputer" : "display", title: m.name(uuid),
                    level: m.level(uuid), maxLevel: m.maxLevel(uuid))
         } : []
-        present()
+        // One display moved on its own: its HUD shows on that display (A-20).
+        present(on: group.count == 1 ? m.display(group[0])?.id : nil)
     }
 
     func show(headline: HUDRow, rows: [HUDRow] = []) {
@@ -73,19 +77,31 @@ final class HUDController {
         present()
     }
 
+    /// The preset hint (H-08): the preset's name, briefly, in the centre of the screen. It has its own switch
+    /// (Settings › Appearance › Automatic notices), so it shows even with the level HUD turned off.
+    func showPreset(_ p: Preset) {
+        guard state.ui.presetHint else { return }
+        model.headline = HUDRow(id: "preset", symbol: "", title: "\(p.emoji)  \(p.name)", level: 0, showsLevel: false)
+        model.rows = []
+        present(force: true, position: .center)
+    }
+
     private func volumeSymbol(_ v: Double) -> String {
         v < 0.01 ? "speaker.fill" : v < 0.34 ? "speaker.wave.1.fill" : v < 0.67 ? "speaker.wave.2.fill" : "speaker.wave.3.fill"
     }
 
-    private func present() {
-        guard state.ui.hudEnabled else { return }
+    private func present(force: Bool = false, position: HUDPosition? = nil, on displayID: CGDirectDisplayID? = nil) {
+        guard state.ui.hudEnabled || force else { return }
         if state.ui.hudHideInFullScreen && Self.frontAppIsFullScreen() { return }
-        guard let screen = NSScreen.main, let content = window.contentView else { return }
+        let chosen = displayID.flatMap { id in
+            NSScreen.screens.first { ($0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value == id }
+        }
+        guard let screen = chosen ?? NSScreen.main, let content = window.contentView else { return }
         content.layoutSubtreeIfNeeded()
         let size = content.fittingSize
         let f = screen.visibleFrame
         let origin: NSPoint
-        switch state.ui.hudPosition {
+        switch position ?? state.ui.hudPosition {
         case .bottom: origin = NSPoint(x: f.midX - size.width / 2, y: f.minY + 90)
         case .center: origin = NSPoint(x: f.midX - size.width / 2, y: f.midY - size.height / 2)
         case .top: origin = NSPoint(x: f.midX - size.width / 2, y: f.maxY - size.height - 20)
@@ -129,7 +145,16 @@ struct HUDView: View {
         .background(VisualEffect().clipShape(RoundedRectangle(cornerRadius: 16)))
     }
 
-    func row(_ r: HUDRow, big: Bool) -> some View {
+    @ViewBuilder func row(_ r: HUDRow, big: Bool) -> some View {
+        if !r.showsLevel {
+            Text(r.title).font(.system(size: 17, weight: .semibold)).lineLimit(2).multilineTextAlignment(.center)
+                .frame(maxWidth: .infinity).padding(.vertical, 6)
+        } else {
+            levelRow(r, big: big)
+        }
+    }
+
+    func levelRow(_ r: HUDRow, big: Bool) -> some View {
         HStack(spacing: 10) {
             Image(systemName: r.symbol).font(.system(size: big ? 18 : 12)).frame(width: big ? 26 : 18)
                 .foregroundStyle(r.muted ? Color.red : Color.primary)

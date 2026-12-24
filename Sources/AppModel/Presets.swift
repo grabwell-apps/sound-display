@@ -34,25 +34,41 @@ public struct Preset: Codable, Equatable, Sendable, Identifiable {
     public var displayGroup: [String] = []
     public var displays: [String: PresetDisplay] = [:]
     public var extraDim: Bool?
+    /// The speaker layout when the preset has a stereo pair or surround roles (B-22); nil = none.
+    public var layout: SpeakerLayout?
     public init(name: String) { self.name = name }
+    /// Stereo and surround presets keep their output members fixed in the editor (H-06, B-22).
+    public var hasLayout: Bool { outputStates.values.contains { $0.role != 0 } }
+    /// "Stereo", "4.0" or "5.1" for the preset row, nil without roles.
+    public var layoutLabel: String? {
+        guard hasLayout else { return nil }
+        switch layout ?? .stereo {
+        case .stereo: return "Stereo"
+        case .quad: return "4.0"
+        case .surround51: return "5.1"
+        }
+    }
 }
 
+// Presets read strictly (O-05): missing fields take their defaults (older versions), but a preset with a field that
+// can't be read is skipped and kept as it was, instead of loading with parts of it silently dropped.
 extension PresetOutput {
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         self.init()
-        volume = c(.volume, volume); muted = c(.muted, muted); delayMs = c(.delayMs, delayMs); balance = c(.balance, balance)
-        role = c(.role, role); effects = c(.effects, effects)
+        volume = try c.strict(.volume, volume); muted = try c.strict(.muted, muted); delayMs = try c.strict(.delayMs, delayMs)
+        balance = try c.strict(.balance, balance); role = try c.strict(.role, role); effects = try c.strict(.effects, effects)
     }
 }
 
 extension Preset {
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        self.init(name: c(.name, "Preset"))
-        id = c(.id, id); emoji = c(.emoji, emoji); outputs = c(.outputs, outputs); outputStates = c(.outputStates, outputStates)
-        input = c(.input, input); apps = c(.apps, apps); displayGroup = c(.displayGroup, displayGroup); displays = c(.displays, displays)
-        extraDim = c(.extraDim, extraDim)
+        self.init(name: try c.strict(.name, "Preset"))
+        id = try c.strict(.id, id); emoji = try c.strict(.emoji, emoji); outputs = try c.strict(.outputs, outputs)
+        outputStates = try c.strict(.outputStates, outputStates); input = try c.strict(.input, input); apps = try c.strict(.apps, apps)
+        displayGroup = try c.strict(.displayGroup, displayGroup); displays = try c.strict(.displays, displays)
+        extraDim = try c.strict(.extraDim, extraDim); layout = try c.strict(.layout, nil)
     }
 }
 
@@ -60,14 +76,29 @@ public struct PresetList: Codable, Equatable, Sendable {
     public var presets: [Preset] = []
     /// The last one applied; highlighted only while the scene still matches (H-03).
     public var lastApplied: UUID?
+    /// Saved presets this version can't read (O-05): not listed, kept as they were and saved back in their places.
+    public var unreadable: [UnreadableItem] = []
     public init() {}
+    private enum CodingKeys: String, CodingKey { case presets, lastApplied }
 }
 
 extension PresetList {
+    /// One preset that can't be read is skipped and kept; the rest load. A list that isn't a list at all makes the
+    /// whole store unreadable (left untouched, see `SettingsStore`).
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         self.init()
-        presets = c(.presets, presets); lastApplied = c(.lastApplied, lastApplied)
+        if let list = try c.decodeIfPresent(TolerantList<Preset>.self, forKey: .presets) {
+            presets = list.items; unreadable = list.unreadable
+        }
+        lastApplied = c(.lastApplied, lastApplied)
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        var list = c.nestedUnkeyedContainer(forKey: .presets)
+        try encodeTolerant(presets, unreadable: unreadable, into: &list)
+        try c.encodeIfPresent(lastApplied, forKey: .lastApplied)
     }
 }
 
@@ -91,9 +122,24 @@ public final class PresetModel: ObservableObject {
     public init(sound: SoundModel, display: DisplayModel, defaults: UserDefaults = .standard) {
         self.sound = sound
         self.display = display
-        store = SettingsStore(defaults: defaults, key: "Presets")
+        store = SettingsStore(defaults: defaults, key: "Presets", keepUnreadable: true)
         list = store.load(PresetList())
     }
+
+    // MARK: Saved data that can't be read (O-05)
+
+    /// Saved presets that couldn't be read (skipped, kept as they were).
+    public var unreadableCount: Int { list.unreadable.count }
+    /// The saved presets couldn't be read at all: they're left untouched and changes aren't saved.
+    public var isBlocked: Bool { store.isBlocked }
+    /// The user's choice after `isBlocked`: replace the unreadable presets with the ones listed now.
+    public func startFresh() {
+        objectWillChange.send()
+        list.unreadable = []
+        store.startFresh(with: list)
+    }
+    /// Called after a preset is saved from the current setup (listening statistics count them).
+    public var onSaved: (() -> Void)?
 
     public var presets: [Preset] { list.presets }
     public func preset(_ id: UUID) -> Preset? { list.presets.first { $0.id == id } }
@@ -118,6 +164,7 @@ public final class PresetModel: ObservableObject {
             o.delayMs = ds.delayMs; o.balance = ds.balance; o.role = ds.role; o.effects = ds.effects
             p.outputStates[uid] = o
         }
+        if p.hasLayout { p.layout = sound.settings.layout }
         p.input = sound.defaultInput
         p.apps = sound.settings.apps.filter { !$0.value.ignored && $0.value.isCustom }
         p.displayGroup = display.activeGroup
@@ -132,17 +179,26 @@ public final class PresetModel: ObservableObject {
         let p = capture(name: name, emoji: emoji)
         list.presets.append(p)
         list.lastApplied = p.id
+        onSaved?()
         return p
     }
 
-    /// Replaces a preset's contents with the current scene, keeping its name, emoji and place.
-    public func update(_ id: UUID) {
-        guard let i = list.presets.firstIndex(where: { $0.id == id }) else { return }
+    /// "Overwrite with Current Settings" (H-09): replaces a preset's contents with the current scene in one step,
+    /// keeping its name, emoji and place. It becomes the current preset; Undo in the editor brings the old contents back.
+    @discardableResult public func overwrite(_ id: UUID) -> Bool {
+        guard let i = list.presets.firstIndex(where: { $0.id == id }) else { return false }
         let old = list.presets[i]
         var p = capture(name: old.name, emoji: old.emoji)
         p.id = old.id
+        undoStack.append(list)
+        if undoStack.count > 50 { undoStack.removeFirst() }
         list.presets[i] = p
+        list.lastApplied = p.id
+        return true
     }
+
+    /// The older name of `overwrite`.
+    public func update(_ id: UUID) { overwrite(id) }
 
     // MARK: Editing (with undo)
 
@@ -178,6 +234,7 @@ public final class PresetModel: ObservableObject {
 
     /// Adds a connected output to a preset with its current level.
     public func addOutput(_ id: UUID, _ uid: String) {
+        guard preset(id)?.hasLayout != true else { return }
         edit(id) { p in
             guard !p.outputs.contains(uid) else { return }
             p.outputs.append(uid)
@@ -187,6 +244,7 @@ public final class PresetModel: ObservableObject {
     }
 
     public func removeOutput(_ id: UUID, _ uid: String) {
+        guard preset(id)?.hasLayout != true else { return }
         edit(id) { p in p.outputs.removeAll { $0 == uid }; p.outputStates[uid] = nil }
     }
 
@@ -213,6 +271,7 @@ public final class PresetModel: ObservableObject {
             guard let o = p.outputStates[uid] else { continue }
             sound.edit(uid) { $0.delayMs = o.delayMs; $0.balance = o.balance; $0.role = o.role; $0.effects = o.effects }
         }
+        if let l = p.layout { sound.settings.layout = l }
         if !connected.isEmpty {
             // Saving the whole list lets missing members rejoin when they come back (the group keeps offline members).
             sound.setGroup(p.outputs)
@@ -246,6 +305,23 @@ public final class PresetModel: ObservableObject {
         return result
     }
 
+    /// The preset "Next preset" / "Previous preset" goes to (H-10): the one after (or before) the current preset in the
+    /// list, wrapping around, skipping presets with nothing connected. With no current preset it starts from the last
+    /// applied one, else from the first (or last). nil when no preset can be applied.
+    public func stepTarget(forward: Bool) -> Preset? {
+        let all = list.presets
+        guard all.contains(where: canApply) else { return nil }
+        guard let anchor = currentID ?? list.lastApplied, let i = all.firstIndex(where: { $0.id == anchor }) else {
+            return forward ? all.first(where: canApply) : all.last(where: canApply)
+        }
+        let n = all.count
+        for k in 1...n {
+            let j = ((i + (forward ? k : -k)) % n + n) % n
+            if canApply(all[j]) { return all[j] }
+        }
+        return nil
+    }
+
     /// Applies one of two presets: the other one if `a` is the current one (Stream Deck / shortcut toggles).
     @discardableResult public func toggle(_ a: UUID, _ b: UUID) -> PresetResult? {
         apply(currentID == a ? b : a)
@@ -263,6 +339,7 @@ public final class PresetModel: ObservableObject {
         let connected = p.outputs.filter(sound.isConnected)
         guard !connected.isEmpty || p.outputs.isEmpty else { return false }
         if Set(sound.activeGroup) != Set(connected) { return false }
+        if let l = p.layout, p.hasLayout, sound.settings.layout != l { return false }
         for uid in connected {
             guard let o = p.outputStates[uid] else { continue }
             if let v = o.volume, let now = sound.volume(uid), abs(v - now) > 0.02 { return false }

@@ -1,0 +1,18 @@
+Headphone correction presets: OPRA
+https://github.com/opra-project/OPRA (commit 65bd1a0bb05c81f56f26cece3bb63324c730a5f5)
+
+OPRA is an open, community-maintained directory of headphone product information and EQ correction curves, started
+at Roon Labs. Each preset is credited to its creator in the app (for example oratory1990, AutoEQ, Rtings/AutoEQ).
+
+OPRA's manufacturer, product and EQ data is licensed under Creative Commons Attribution-ShareAlike 4.0 International
+(CC BY-SA 4.0): https://creativecommons.org/licenses/by-sa/4.0/
+
+Changes made for this app: only parametric presets are kept (12594 presets for 6229 products from
+714 brands; 0 entries left out); vendor logos, product artwork and descriptions are left out; fields
+are renamed and stored in a compact form (catalog.json). This adapted catalogue is licensed under CC BY-SA 4.0 as
+well. You may copy, adapt and share it under those terms, independently of the app's own MIT licence.
+
+OPRA includes data from the AutoEQ project (https://github.com/jaakkopasanen/AutoEq), MIT License,
+Copyright (c) 2018-2022 Jaakko Pasanen.
+
+The OPRA logo (opra-logo.png) is shown as OPRA asks, to attribute the catalogue.

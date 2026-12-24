@@ -1,6 +1,7 @@
 import SwiftUI
 import AppKit
 import AppModel
+import SoundCore
 
 private func clock(_ s: Double) -> String {
     let t = max(0, Int(s.rounded()))
@@ -157,8 +158,11 @@ struct PresetRow: View {
                 HStack {
                     Text(preset.name).font(.system(size: 12.5 * state.ui.scale, weight: current ? .semibold : .regular)).lineLimit(1)
                     Spacer()
+                    if let l = preset.layoutLabel {
+                        Text(l).font(.caption2.bold()).padding(.horizontal, 4).background(Capsule().fill(Color.secondary.opacity(0.15)))
+                    }
                     if a.total > 0 && a.connected < a.total {
-                        Text("\(a.connected) of \(a.total) connected").font(.caption2).foregroundStyle(.secondary)
+                        Text(a.connected == 0 ? "All offline" : "\(a.connected) of \(a.total) connected").font(.caption2).foregroundStyle(.secondary)
                     }
                 }.contentShape(Rectangle())
             }
@@ -172,7 +176,9 @@ struct PresetRow: View {
         .onHover { hovering = $0 }
         .contextMenu {
             Button("Apply") { apply() }
-            Button("Update to Current Setup") { state.presets.update(preset.id) }
+            Button("Overwrite with Current Settings") {
+                if state.presets.overwrite(preset.id) { state.sound.notice = "“\(preset.name)” now holds the current settings. Undo is in its editor." }
+            }
             Button("Edit…", action: edit)
             Button("Rename…") {
                 if let n = askForText(title: "Rename Preset", message: "", value: preset.name), !n.isEmpty { state.presets.rename(preset.id, n) }
@@ -216,11 +222,20 @@ struct PresetEditor: View {
                                     .frame(width: 110)
                                 Text(percent(Double(v))).font(.caption.monospacedDigit()).frame(width: 36)
                             }
-                            IconButton(symbol: "minus.circle", help: "Remove from the preset") { state.presets.removeOutput(id, uid) }
+                            if let r = p.outputStates[uid]?.role, r != 0 {
+                                Text(SpeakerRole(rawValue: r)?.short ?? "").font(.caption2.bold())
+                            }
+                            if !p.hasLayout {
+                                IconButton(symbol: "minus.circle", help: "Remove from the preset") { state.presets.removeOutput(id, uid) }
+                            }
                         }
                     }
+                    if p.hasLayout {
+                        Text("A \(p.layoutLabel == "Stereo" ? "stereo" : "surround") preset keeps its outputs. To change them, set up the speakers and choose Overwrite with Current Settings.")
+                            .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                    }
                     let addable = state.sound.visibleOutputs.filter { !p.outputs.contains($0.uid) }
-                    if !addable.isEmpty {
+                    if !addable.isEmpty && !p.hasLayout {
                         Menu("Add Output Devices") {
                             ForEach(addable, id: \.uid) { d in Button(state.sound.name(d.uid)) { state.presets.addOutput(id, d.uid) } }
                         }.fixedSize()
@@ -294,7 +309,10 @@ struct PlaybackSettings: View {
         menu.addItem(.separator())
         menu.addItem(withTitle: "Presets", action: nil, keyEquivalent: "").isEnabled = false
         for p in pm.presets {
-            let item = MenuAction.item("\(p.emoji)  \(p.name)") { _ = state.presets.apply(p.id) }
+            let item = MenuAction.item("\(p.emoji)  \(p.name)") {
+                // H-08: the preset's name in the centre of the screen.
+                if state.presets.apply(p.id) != nil { (NSApp.delegate as? AppDelegate)?.automation?.feedback("preset") }
+            }
             item.state = pm.currentID == p.id ? .on : .off
             item.isEnabled = pm.canApply(p)
             menu.addItem(item)

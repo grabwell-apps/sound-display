@@ -16,6 +16,9 @@
 #define GSD_MAX_STAGES 10
 #define GSD_MAX_BANDS 40
 #define GSD_MAX_FRAMES 8192
+#define GSD_SUB_HZ 120.0
+#define GSD_TEST_HZ 440.0
+#define GSD_TEST_LEVEL 0.1f
 
 typedef enum { GSD_STAGE_NONE = 0, GSD_STAGE_BIQUADS = 1, GSD_STAGE_BALANCE = 2, GSD_STAGE_AU = 3 } gsd_stage_kind;
 
@@ -63,7 +66,9 @@ typedef struct {
     float gain;
     float current;
     int32_t muted;
-    int32_t role;            // 0 stereo, 1 left channel only, 2 right channel only (stereo pair)
+    int32_t role;            // 0 full stereo, 1 front left, 2 front right, 3 centre, 4 left surround,
+                             // 5 right surround, 6 subwoofer (B-10, B-22): roles play one signal on both channels
+    int32_t swap;            // 1 = left and right change places (B-23)
     float balance;           // -1 … +1
     int32_t delayFrames;     // wanted delay, 0 … capacity-1
     float *delayBuffer;      // 2 × capacity floats, set up before starting
@@ -71,6 +76,8 @@ typedef struct {
     int32_t writePos;
     gsd_chain fx;
     float peakL, peakR;
+    gsd_coefs sub;           // subwoofer low-pass (set by gsd_output_alloc_delay)
+    float subZ[2];
 } gsd_output;
 
 typedef struct {
@@ -83,11 +90,18 @@ typedef struct {
     float tmpL[GSD_MAX_FRAMES], tmpR[GSD_MAX_FRAMES];
     // Audio Unit input hand-off.
     float *auInL, *auInR;
+    // Channel test (B-23): output index (-1 none) and side (1 left, 2 right, 3 both).
+    int32_t testOutput, testSide;
+    double testPhase;
+    float testEnvelope;
+    // Health (B-24), written by the audio thread: render calls, and calls where the apps' sound was missing.
+    uint64_t renders, starved;
+    int32_t inputsNeeded;    // input buffers the sources read (set before starting)
 } gsd_engine;
 
 gsd_engine *gsd_engine_create(double sampleRate);
 void gsd_engine_destroy(gsd_engine *e);
-/// Gives output `index` a delay line able to hold `seconds`.
+/// Gives output `index` a delay line able to hold `seconds` (and sets up its subwoofer filter).
 void gsd_output_alloc_delay(gsd_engine *e, int index, double seconds);
 
 /// The IOProc body: mixes `input` into `output`.

@@ -220,7 +220,7 @@ public final class MIDIModel: ObservableObject {
         case .appVolume(let ids): return ids.first.map { Double(s.settings.apps[$0]?.volume ?? 1) }
         case .focusApp: return frontApp().map { Double(s.settings.apps[$0]?.volume ?? 1) }
         case .deviceVolume(let uid): return s.volume(uid).map(Double.init)
-        case .brightness: return d.groupLevel
+        case .brightness: return d.keysLevel
         case .displayBrightness(let uuid): return min(1, d.level(uuid))
         case .micVolume: return s.defaultInput.flatMap(s.inputVolume).map(Double.init)
         case .action, .muteApps: return nil
@@ -243,7 +243,7 @@ public final class MIDIModel: ObservableObject {
             guard let id = frontApp() else { return }
             s.setAppVolume(id, Float(v)); onChange?("app:\(id)")
         case .deviceVolume(let uid): s.setVolume(uid, Float(v)); onChange?("volume")
-        case .brightness: d.setGroupLevel(v); onChange?("brightness")
+        case .brightness: d.setKeysLevel(v); onChange?("brightness")
         case .displayBrightness(let uuid): d.setLevel(uuid, v); onChange?("brightness")
         case .micVolume: if let i = s.defaultInput { s.setInputVolume(i, Float(v)); onChange?("input") }
         case .action, .muteApps: break

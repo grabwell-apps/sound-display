@@ -49,9 +49,28 @@ let controlUsage = """
     volume <0-100|+n|-n>                    the speaker group's volume
     mute [on|off|toggle]                    mute everything
     brightness [display <name>] <0-100|+n|-n>
-    preset <name|id>                        apply a preset
+    brightness method [together|individually]   what the brightness keys and controllers move
+    display <issues|retry <display>|keep <display>>   displays that weren't put back as they were
+    preset <name|id|next|previous>          apply a preset, or step through them in order
+    preset overwrite <name|id>              replace a preset's contents with the current settings
     output <toggle|only|mute|volume> <device> [value]
+    output role <device> <unassigned|fl|fr|c|ls|rs|sub>   speaker role in the layout
+    output swap <device> [on|off|toggle]    swap left and right on one speaker
+    output channels <device> <left> <right>|reset   physical channels (1-based)
+    output test <device>                    a quiet tone on its left, then right channel
+    output prepare <device> [on|off|toggle] keep it ready for effects (no gap; a little latency)
+    layout [stereo|4.0|5.1|swap|clear|test] speaker layout for stereo pairs and surround
+    alert [output <device|follow|system>] [volume <0-100|+n|-n>]   alert sounds
+    offline [forget <device>]               outputs that aren't connected
+    retry                                   try audio processing again after it stopped
+    correction search <text>                headphone corrections by brand, model or creator
+    correction apply <output> <preset id>   make a catalogue preset the output's correction
+    correction remove <output>              remove the output's headphone correction
+    effects list <output|app>               the effect chain, numbered
+    effects bypass-plugins <output|app> [on|off|toggle]   skip every Audio Unit (still editable)
+    effects restore <output|app> <number>   put an effect back to how it was when added
     input <select|volume|mute> <device> [value]
+    input <next|previous>                   step the microphone through the inputs
     app <volume|mute|boost|reset> <app> [value]
     media <play-pause|play|pause|next|previous|seek> [seconds]
     virtual <list|add WxH [hidpi]|remove <name>>   virtual displays
@@ -132,16 +151,32 @@ let tools: [Tool] = [
         if let d = str(a, "display") { return ["brightness", "display", d, s] }
         return ["brightness", s]
     },
-    Tool(name: "apply_preset", description: "Applies a saved preset.",
-         schema: schema(["preset": ("string", "preset id or name")], required: ["preset"])) { a in str(a, "preset").map { ["preset", $0] } },
-    Tool(name: "control_output", description: "Adds/removes a speaker (toggle), plays only on it (only), mutes it or sets its volume.",
-         schema: schema(["action": ("string", "toggle, only, mute or volume"), "device": ("string", "output id or name"),
-                         "value": ("string", "for mute: on/off/toggle; for volume: 0-100 or +n/-n")], required: ["action", "device"])) { a in
+    Tool(name: "display_recovery", description: "Lists displays that weren't put back as they were (after being turned off, reconnected or a mode change), retries restoring one, or keeps its current mode.",
+         schema: schema(["action": ("string", "issues, retry or keep"), "display": ("string", "for retry/keep: display id or name")], required: ["action"])) { a in
+        guard let ac = str(a, "action") else { return nil }
+        return ["display", ac] + (str(a, "display").map { [$0] } ?? [])
+    },
+    Tool(name: "apply_preset", description: "Applies a saved preset, or the next or previous one in the list.",
+         schema: schema(["preset": ("string", "preset id or name, or next / previous")], required: ["preset"])) { a in str(a, "preset").map { ["preset", $0] } },
+    Tool(name: "control_output", description: "Adds/removes a speaker (toggle), plays only on it (only), mutes it, sets its volume, gives it a layout role (role), swaps its left and right (swap) or plays a left/right test tone (test).",
+         schema: schema(["action": ("string", "toggle, only, mute, volume, role, swap or test"), "device": ("string", "output id or name"),
+                         "value": ("string", "for mute/swap: on/off/toggle; for volume: 0-100 or +n/-n; for role: unassigned, fl, fr, c, ls, rs or sub")], required: ["action", "device"])) { a in
         guard let ac = str(a, "action"), let d = str(a, "device") else { return nil }
         return ["output", ac, d] + (str(a, "value").map { [$0] } ?? [])
     },
-    Tool(name: "control_input", description: "Chooses the microphone, sets its level or mutes it.",
-         schema: schema(["action": ("string", "select, volume or mute"), "device": ("string", "microphone id or name (default: current)"),
+    Tool(name: "headphone_correction", description: "Searches the bundled headphone correction catalogue (OPRA, CC BY-SA 4.0; presets credited to their creators) by brand, model or creator, applies a preset to an output, or removes an output's correction.",
+         schema: schema(["action": ("string", "search, apply or remove"), "text": ("string", "for search: brand, model or creator"),
+                         "device": ("string", "for apply/remove: output id or name"), "preset": ("string", "for apply: preset id from search")], required: ["action"])) { a in
+        guard let ac = str(a, "action") else { return nil }
+        switch ac {
+        case "search": return str(a, "text").map { ["correction", "search", $0] }
+        case "apply": guard let d = str(a, "device"), let p = str(a, "preset") else { return nil }; return ["correction", "apply", d, p]
+        case "remove": return str(a, "device").map { ["correction", "remove", $0] }
+        default: return nil
+        }
+    },
+    Tool(name: "control_input", description: "Chooses the microphone (or steps to the next or previous one), sets its level or mutes it.",
+         schema: schema(["action": ("string", "select, volume, mute, next or previous"), "device": ("string", "microphone id or name (default: current)"),
                          "value": ("string", "for mute: on/off/toggle; for volume: 0-100 or +n/-n")], required: ["action"])) { a in
         guard let ac = str(a, "action") else { return nil }
         return ["input", ac] + (str(a, "device").map { [$0] } ?? []) + (str(a, "value").map { [$0] } ?? [])

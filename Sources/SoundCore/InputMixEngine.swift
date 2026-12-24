@@ -12,6 +12,8 @@ public struct InputMixPlan: Codable, Equatable, Sendable {
     public var micMuted: [String: Bool] = [:]
     /// Short test tone mixed in (to check levels in the recorder).
     public var testTone = false
+    /// Also make "Grabwell Split Input" (E-07 "Combined and separate"); false = only the stereo Mix Input.
+    public var split = true
     public init() {}
 }
 
@@ -22,7 +24,10 @@ public protocol InputMixEngine: AnyObject {
     @discardableResult func start(_ plan: InputMixPlan) -> Bool
     func update(_ plan: InputMixPlan)
     func stop()
-    /// Peak levels 0…1: "apps" and each mic uid.
+    /// Peak levels, linear (1 = 0 dBFS; sources can go over before the mix is limited). Keys (E-06):
+    /// "apps" and each mic uid: level after gain and mute; "activity:apps", "activity:<uid>": the incoming signal
+    /// before gain and mute; "group:apps", "group:mics", "group:combined": the groups and the whole mix before its
+    /// 0 dBFS ceiling.
     func levels() -> [String: Float]
 }
 
@@ -31,6 +36,8 @@ public final class FakeInputMix: InputMixEngine {
     public var problem: String?
     public private(set) var plans: [InputMixPlan] = []
     public var failNext = false
+    /// What `levels()` returns while running (tests set it).
+    public var fakeLevels: [String: Float] = ["apps": 0.5]
     public init() {}
     public func start(_ plan: InputMixPlan) -> Bool {
         if failNext { problem = "failed"; failNext = false; return false }
@@ -38,7 +45,7 @@ public final class FakeInputMix: InputMixEngine {
     }
     public func update(_ plan: InputMixPlan) { plans.append(plan) }
     public func stop() { isRunning = false }
-    public func levels() -> [String: Float] { isRunning ? ["apps": 0.5] : [:] }
+    public func levels() -> [String: Float] { isRunning ? fakeLevels : [:] }
 }
 
 /// Process ids the sound engine must leave out of its "everything" tap (the Input Mix helper's own sound).
@@ -68,7 +75,7 @@ public final class TapInputMix: InputMixEngine {
     public func start(_ plan: InputMixPlan) -> Bool {
         stop()
         do {
-            try makeSplit(plan)
+            if plan.split { try makeSplit(plan) }
             try startHelper(plan)
             try makeMix()
             isRunning = true; problem = nil
@@ -211,7 +218,9 @@ public enum MixHost {
         var micGains: [Float] = Array(repeating: 1, count: 8)
         var tone = false
         var phase: Float = 0
-        var peaks: [Float] = Array(repeating: 0, count: 9)   // 0 = apps, 1… = mics
+        var peaks: [Float] = Array(repeating: 0, count: 9)   // after gain and mute: 0 = apps, 1… = mics
+        var activity: [Float] = Array(repeating: 0, count: 9) // incoming, before gain and mute
+        var groups: [Float] = [0, 0]                          // microphones together, the whole mix before its ceiling
     }
 
     public static func run() -> Never {
@@ -274,28 +283,37 @@ public enum MixHost {
                     guard stream < ins.count, let d = ins[stream].mData?.assumingMemoryBound(to: Float.self) else { stream += 1; continue }
                     let c = Int(max(1, ins[stream].mNumberChannels))
                     let g = shared.micGains[min(m, 7)]
-                    var peak: Float = 0
+                    var peak: Float = 0, incoming: Float = 0
                     for f in 0..<frames {
-                        let l = d[f * c] * g
-                        let r = (chans[m] > 1 && c > 1 ? d[f * c + 1] : d[f * c]) * g
+                        let rl = d[f * c], rr = chans[m] > 1 && c > 1 ? d[f * c + 1] : d[f * c]
+                        let l = rl * g, r = rr * g
                         od[f * oc] += l
                         if oc > 1 { od[f * oc + 1] += r }
                         peak = max(peak, abs(l), abs(r))
+                        incoming = max(incoming, abs(rl), abs(rr))
                     }
                     shared.peaks[1 + min(m, 7)] = max(shared.peaks[1 + min(m, 7)], peak)
+                    shared.activity[1 + min(m, 7)] = max(shared.activity[1 + min(m, 7)], incoming)
                     stream += 1
                 }
+                // Only the microphones are in the buffer so far: their group level.
+                var micGroup: Float = 0
+                for i in 0..<(frames * oc) { micGroup = max(micGroup, abs(od[i])) }
+                shared.groups[0] = max(shared.groups[0], micGroup)
                 if hasTap, ins.count > 0, let d = ins[ins.count - 1].mData?.assumingMemoryBound(to: Float.self) {
                     let c = Int(max(1, ins[ins.count - 1].mNumberChannels))
                     let g = shared.appGain
-                    var peak: Float = 0
+                    var peak: Float = 0, incoming: Float = 0
                     for f in 0..<frames {
-                        let l = d[f * c] * g, r = (c > 1 ? d[f * c + 1] : d[f * c]) * g
+                        let rl = d[f * c], rr = c > 1 ? d[f * c + 1] : d[f * c]
+                        let l = rl * g, r = rr * g
                         od[f * oc] += l
                         if oc > 1 { od[f * oc + 1] += r }
                         peak = max(peak, abs(l), abs(r))
+                        incoming = max(incoming, abs(rl), abs(rr))
                     }
                     shared.peaks[0] = max(shared.peaks[0], peak)
+                    shared.activity[0] = max(shared.activity[0], incoming)
                 }
                 if shared.tone {
                     for f in 0..<frames {
@@ -306,8 +324,10 @@ public enum MixHost {
                         if oc > 1 { od[f * oc + 1] += s }
                     }
                 }
-                // A gentle ceiling so the sum never clips.
-                for i in 0..<(frames * oc) { let x = od[i]; od[i] = x > 1 ? 1 : x < -1 ? -1 : x }
+                // The whole mix before its ceiling (over 1 = cut here), then a ceiling so the sum never wraps.
+                var combined: Float = 0
+                for i in 0..<(frames * oc) { let x = od[i]; combined = max(combined, abs(x)); od[i] = x > 1 ? 1 : x < -1 ? -1 : x }
+                shared.groups[1] = max(shared.groups[1], combined)
             }
             var p: AudioDeviceIOProcID?
             guard AudioDeviceCreateIOProcIDWithBlock(&p, aggregate, DispatchQueue(label: "mixhost", qos: .userInteractive), block) == noErr, let p else { return }
@@ -336,9 +356,11 @@ public enum MixHost {
             DispatchQueue.main.async { teardown(); exit(0) }
         }
         Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { _ in
-            var out: [String: Float] = ["apps": shared.peaks[0]]
-            for (i, uid) in micUIDs.prefix(8).enumerated() { out[uid] = shared.peaks[1 + i] }
-            for i in shared.peaks.indices { shared.peaks[i] *= 0.6 }
+            var out: [String: Float] = ["apps": shared.peaks[0], "activity:apps": shared.activity[0],
+                                        "group:apps": shared.peaks[0], "group:mics": shared.groups[0], "group:combined": shared.groups[1]]
+            for (i, uid) in micUIDs.prefix(8).enumerated() { out[uid] = shared.peaks[1 + i]; out["activity:" + uid] = shared.activity[1 + i] }
+            for i in shared.peaks.indices { shared.peaks[i] *= 0.6; shared.activity[i] *= 0.6 }
+            for i in shared.groups.indices { shared.groups[i] *= 0.6 }
             if let d = try? JSONEncoder().encode(out) {
                 FileHandle.standardOutput.write(d + Data([0x0A]))
             }

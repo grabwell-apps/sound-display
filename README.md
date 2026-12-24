@@ -21,13 +21,14 @@ Free and open source. Part of Grabwell Utilities.
   Output and microphone priority lists decide what's used when devices come and go.
 - **Better Bluetooth headphones.** While a headset's microphone is in use, macOS drops its sound to mono call
   quality. The app keeps the microphone on a built-in or wired one instead.
-- **Effects.** An equalizer, correction profiles for your headphones (Equalizer APO and AutoEq text), balance and
-  Audio Units.
+- **Surround and stereo pairs.** Give speakers roles in a 2.0, 4.0 or 5.1 layout, test each side, and swap channels.
+- **Effects.** An equalizer, built-in corrections for over 6,000 headphones (from the open OPRA catalogue), your own
+  Equalizer APO / AutoEq files, balance, and Audio Units with their presets.
 - **Input Mix.** One microphone input that carries your voice and your apps' sound, for calls and recordings.
 
 ### Displays
 
-- **One brightness for all screens,** with Extra Dim below the lowest hardware level, and above 100% on displays that
+- **One brightness for all screens,** or one screen at a time, with Extra Dim below the lowest hardware level, and above 100% on displays that
   allow it.
 - **Resolution, refresh rate and sharp HiDPI modes,** with 15 seconds to keep or undo a change.
 - **Main display, display off and on, monitor speakers** (volume of a monitor's own speakers), and **virtual
@@ -35,11 +36,13 @@ Free and open source. Part of Grabwell Utilities.
 
 ### Control
 
-- **Presets:** save a sound and display setup, and switch with one click.
+- **Presets:** save a sound and display setup, and switch with one click or a shortcut.
+- **Displays come back as you left them** after a disconnect or a failed change.
 - **Now Playing** with play, pause and skip, and a **sleep timer**.
 - **Keys and shortcuts:** the volume and brightness keys with an on-screen display and finer steps, plus your own
   global shortcuts.
 - **MIDI controllers:** turn a knob to set a volume, with Learn, ready templates and smooth pickup.
+- **Search in Settings,** notifications, and listening statistics with menu bar icons to unlock.
 - **Scripts and AI agents:** the `gsd` command, `grabwell-sd://` links for Shortcuts, and an MCP server so an agent
   can check and set your sound and screens.
 
@@ -80,4 +83,5 @@ swift test                      # the tests use pretend sound and display system
 
 MIT: see [LICENSE](LICENSE). Display control adapts code from [Crisp](https://github.com/didriksg/crisp) and
 [FreeDisplay](https://github.com/huberdf/FreeDisplay), both MIT; their notices are in the app (Settings › About).
-Changes are listed in [CHANGELOG.md](CHANGELOG.md).
+Headphone corrections come from [OPRA](https://github.com/opra-project/OPRA) (CC BY-SA 4.0); each preset is credited to
+its creator in the app. Changes are listed in [CHANGELOG.md](CHANGELOG.md).

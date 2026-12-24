@@ -23,23 +23,49 @@ public struct UnitRef: Codable, Equatable, Sendable {
     public var name: String
     /// The unit's own saved state (its "class info"), as a property list.
     public var state: Data?
-    public init(type: UInt32, subtype: UInt32, manufacturer: UInt32, name: String, state: Data? = nil) {
+    /// The name of the plug-in preset last chosen (D-13), for display; the state above holds the settings.
+    public var preset: String?
+    public init(type: UInt32, subtype: UInt32, manufacturer: UInt32, name: String, state: Data? = nil, preset: String? = nil) {
         self.type = type; self.subtype = subtype; self.manufacturer = manufacturer; self.name = name; self.state = state
+        self.preset = preset
+    }
+    /// Same plug-in (whatever its settings).
+    public func isSamePlugin(as o: UnitRef) -> Bool { type == o.type && subtype == o.subtype && manufacturer == o.manufacturer }
+}
+
+/// Where a headphone correction came from, so the app can credit it (D-03). Nil for imported files.
+public struct CorrectionSource: Codable, Equatable, Sendable {
+    /// The catalogue's name ("OPRA") and home page.
+    public var catalogue: String
+    public var catalogueURL: String
+    public var license: String
+    /// The catalogue's id for the preset ("<product id>/<n>").
+    public var presetID: String
+    public var vendor: String
+    public var product: String
+    /// Who made the preset (credited first), what it targets, and the creator's own link (may be empty).
+    public var creator: String
+    public var details: String
+    public var link: String
+    public init(catalogue: String, catalogueURL: String, license: String, presetID: String, vendor: String, product: String,
+                creator: String, details: String, link: String) {
+        self.catalogue = catalogue; self.catalogueURL = catalogueURL; self.license = license; self.presetID = presetID
+        self.vendor = vendor; self.product = product; self.creator = creator; self.details = details; self.link = link
     }
 }
 
 public enum Effect: Codable, Equatable, Sendable {
     /// The 6-band equaliser.
     case equalizer(bands: [EQBand], preampDb: Double)
-    /// A headphone correction profile (built in or imported from a text file).
-    case correction(name: String, bands: [EQBand], preampDb: Double)
+    /// A headphone correction profile: from the bundled catalogue (with its source) or imported from a text file.
+    case correction(name: String, bands: [EQBand], preampDb: Double, source: CorrectionSource? = nil)
     case balance(Double)
     case unit(UnitRef)
 
     public var title: String {
         switch self {
         case .equalizer: return "Equalizer"
-        case .correction(let name, _, _): return name.isEmpty ? "Headphone Correction" : name
+        case .correction(let name, _, _, _): return name.isEmpty ? "Headphone Correction" : name
         case .balance: return "Balance"
         case .unit(let u): return u.name
         }
@@ -50,15 +76,64 @@ public struct EffectSlot: Codable, Equatable, Identifiable, Sendable {
     public var id: UUID
     public var effect: Effect
     public var bypass: Bool
-    public init(id: UUID = UUID(), _ effect: Effect, bypass: Bool = false) { self.id = id; self.effect = effect; self.bypass = bypass }
+    /// The effect as it was when added (D-11): its parameters, and for a plug-in its state and preset. Nil for effects
+    /// saved before this existed.
+    public var added: Effect?
+    public init(id: UUID = UUID(), _ effect: Effect, bypass: Bool = false) {
+        self.id = id; self.effect = effect; self.bypass = bypass; self.added = effect
+    }
+    public var isUnit: Bool { if case .unit = effect { return true } else { return false } }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = (try? c.decodeIfPresent(UUID.self, forKey: .id)) ?? UUID()
+        effect = try c.decode(Effect.self, forKey: .effect)
+        bypass = (try? c.decodeIfPresent(Bool.self, forKey: .bypass)) ?? false
+        added = try? c.decodeIfPresent(Effect.self, forKey: .added)
+    }
 }
 
 public struct EffectChain: Codable, Equatable, Sendable {
     public var slots: [EffectSlot]
-    public init(_ slots: [EffectSlot] = []) { self.slots = slots }
+    /// Every Audio Unit in the chain is skipped (D-12). They keep running, so they stay editable; each keeps its own
+    /// on/off choice for when this is turned off again.
+    public var unitsBypassed: Bool
+    /// Saved effects this version can't read (O-05): never played, kept as they were and written back in their places.
+    public var unreadable: [UnreadableItem] = []
+    public init(_ slots: [EffectSlot] = [], unitsBypassed: Bool = false) { self.slots = slots; self.unitsBypassed = unitsBypassed }
     public var isEmpty: Bool { slots.allSatisfy(\.bypass) }
     /// Identity of each plug-in slot: adding or removing a plug-in needs an engine rebuild.
     public var unitKeys: [String] { slots.compactMap { if case .unit = $0.effect { return $0.id.uuidString } else { return nil } } }
+    public var hasUnits: Bool { slots.contains(where: \.isUnit) }
+    /// Whether a slot is skipped when the sound passes: its own switch, or "bypass all plug-ins" for a plug-in.
+    public func isSkipped(_ slot: EffectSlot) -> Bool { slot.bypass || (unitsBypassed && slot.isUnit) }
+
+    private enum CodingKeys: String, CodingKey { case slots, unitsBypassed }
+
+    /// Effects are read one by one: one that can't be read is skipped and kept, the others load (O-05).
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        if let list = try? c.decodeIfPresent(TolerantList<EffectSlot>.self, forKey: .slots) {
+            slots = list.items; unreadable = list.unreadable
+        } else if let raw = try? c.decodeIfPresent(RawJSON.self, forKey: .slots) {
+            slots = []; unreadable = [UnreadableItem(index: -1, raw: raw)]   // not even a list: kept whole (index -1)
+        } else {
+            slots = []
+        }
+        unitsBypassed = (try? c.decodeIfPresent(Bool.self, forKey: .unitsBypassed)) ?? false
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        if slots.isEmpty, let whole = unreadable.first(where: { $0.index < 0 }) {
+            try c.encode(whole.raw, forKey: .slots)   // written back as it was, until effects are added here
+            try c.encode(unitsBypassed, forKey: .unitsBypassed)
+            return
+        }
+        var list = c.nestedUnkeyedContainer(forKey: .slots)
+        try encodeTolerant(slots, unreadable: unreadable.filter { $0.index >= 0 }, into: &list)
+        try c.encode(unitsBypassed, forKey: .unitsBypassed)
+    }
 
     public static let defaultEqualizer = Effect.equalizer(bands: [
         EQBand(.lowShelf, 60), EQBand(.peak, 230), EQBand(.peak, 910),

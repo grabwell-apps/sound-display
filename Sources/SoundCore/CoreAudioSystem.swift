@@ -84,6 +84,8 @@ public final class CoreAudioSystem: AudioSystem {
                 }
             }
             ls.append(PropertyListener(id, CA.addr(kAudioDevicePropertyDeviceIsAlive)) { [weak self] in self?.changed() })
+            // A changed rate matters for call mode (B-12) and for formats the engine can't use (B-24).
+            ls.append(PropertyListener(id, CA.addr(kAudioDevicePropertyNominalSampleRate)) { [weak self] in self?.changed() })
             deviceListeners[id] = ls
         }
     }
@@ -108,7 +110,8 @@ public final class CoreAudioSystem: AudioSystem {
                             isOurs: uid.hasPrefix(ourDevicePrefix) || uid.hasPrefix("CATap") ,
                             dataSource: dataSourceName(id, output: outs > 0),
                             sampleRate: CA.get(id, CA.addr(kAudioDevicePropertyNominalSampleRate), Float64(48_000)),
-                            outputLatencyFrames: outs > 0 ? latency(id) : 0)
+                            outputLatencyFrames: outs > 0 ? latency(id) : 0,
+                            latencyKnown: outs == 0 || (CA.has(id, CA.addr(kAudioDevicePropertyLatency, kAudioObjectPropertyScopeOutput)) && latency(id) > 0))
         if transportCode == kAudioDeviceTransportTypeAggregate, d.isOurs == false, name.hasPrefix("CADefaultDeviceAggregate") { d.isOurs = true }
         return d
     }
@@ -296,6 +299,24 @@ public final class CoreAudioSystem: AudioSystem {
         CA.array(CA.system, CA.addr(kAudioHardwarePropertyDevices), AudioObjectID.self)
             .compactMap { CA.string($0, CA.addr(kAudioDevicePropertyDeviceUID)) }
             .filter { $0.hasPrefix(ourDevicePrefix) }
+    }
+
+    // MARK: Alert volume (B-20)
+
+    // macOS keeps the alert volume outside Core Audio. AppleScript's Standard Additions read and set it inside this
+    // process (no other app is asked, so no Automation permission is needed). Main thread only.
+
+    public func alertVolume() -> Float? {
+        var err: NSDictionary?
+        guard let r = NSAppleScript(source: "alert volume of (get volume settings)")?.executeAndReturnError(&err), err == nil else { return nil }
+        let v = r.int32Value
+        return (0...100).contains(v) ? Float(v) / 100 : nil
+    }
+
+    public func setAlertVolume(_ value: Float) {
+        let n = Int((max(0, min(1, value)) * 100).rounded())
+        var err: NSDictionary?
+        _ = NSAppleScript(source: "set volume alert volume \(n)")?.executeAndReturnError(&err)
     }
 
     public func audioProcesses() -> [AudioProcess] {

@@ -27,6 +27,8 @@ final class EDROverlays {
     private lazy var commandQueue = device?.makeCommandQueue()
 
     var activeIDs: [CGDirectDisplayID] { Array(overlays.keys) }
+    /// A Metal device exists (checked once).
+    nonisolated static let metalAvailable = MTLCreateSystemDefaultDevice() != nil
 
     /// Sets the multiplier; 1 (or less) removes the overlay. Returns false if one was needed but couldn't
     /// be made (no screen or no Metal).

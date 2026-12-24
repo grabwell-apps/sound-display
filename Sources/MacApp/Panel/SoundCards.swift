@@ -65,16 +65,17 @@ struct OutputsCard: View {
         Card(card: .outputs, accessory: { LayoutMenu(card: .outputs) }) {
             if !state.ui.hideOutputList {
                 VStack(spacing: 4) {
-                    ForEach(s.visibleOutputs) { d in OutputRow(device: d) }
-                    let offline = s.settings.group.filter { !s.isConnected($0) }
-                    ForEach(offline, id: \.self) { uid in
-                        HStack {
-                            Image(systemName: "bolt.horizontal.circle").foregroundStyle(.tertiary)
-                            Text(s.name(uid)).foregroundStyle(.tertiary)
-                            Spacer()
-                            Text("Rejoins when connected").font(.caption2).foregroundStyle(.tertiary)
-                        }.font(.system(size: 12)).help("This speaker is in the group and will play again when it reconnects")
+                    if s.activeGroup.count > 1 && s.canProcess { LayoutBar() }
+                    if let note = s.alignmentNote {
+                        Label(note, systemImage: "timer").font(.caption2).foregroundStyle(.secondary)
+                            .frame(maxWidth: .infinity, alignment: .leading).fixedSize(horizontal: false, vertical: true)
                     }
+                    ForEach(s.visibleOutputs) { d in OutputRow(device: d) }
+                    let offline = s.offlineOutputs.filter { s.settings.showOfflineOutputs || s.settings.group.contains($0) }
+                    if !offline.isEmpty, let count = s.offlineSummary(s.visibleOutputs.map(\.uid) + s.offlineOutputs) {
+                        Text(count).font(.caption2).foregroundStyle(.tertiary).frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    ForEach(offline, id: \.self) { uid in OfflineOutputRow(uid: uid) }
                     let hidden = s.hiddenDevices.filter(\.hasOutput)
                     if !hidden.isEmpty {
                         Button(showHidden ? "Hide \(hidden.count) hidden" : "\(hidden.count) hidden…") { showHidden.toggle() }
@@ -151,8 +152,17 @@ struct OutputRow: View {
                     .help("Call quality (mono, 16 kHz) because the headphones' microphone is in use. Click to use another microphone and get stereo back.")
                 }
                 if selected && s.activeGroup.count > 1 && ds.role != 0 {
-                    Text(ds.role == 1 ? "L" : "R").font(.caption2.bold()).padding(.horizontal, 4)
-                        .background(Capsule().fill(state.ui.accentColor.opacity(0.25)))
+                    let active = s.effectiveRole(uid) == ds.speakerRole
+                    Text(ds.speakerRole.short).font(.caption2.bold()).padding(.horizontal, 4)
+                        .background(Capsule().fill(state.ui.accentColor.opacity(active ? 0.25 : 0.08)))
+                        .foregroundStyle(active ? .primary : .tertiary)
+                        .help(active ? "Plays \(ds.speakerRole.title)" : "\(ds.speakerRole.title) (waiting for the layout to be complete)")
+                }
+                if ds.swapChannels {
+                    Image(systemName: "arrow.left.arrow.right").font(.caption2).foregroundStyle(.secondary).help("Left and right are swapped")
+                }
+                if let t = s.channelTest?.current, t.uid == uid {
+                    Text("♪ \(t.label)").font(.caption2.bold()).foregroundStyle(state.ui.accentColor)
                 }
                 if !two, let vol, selected {
                     LevelSlider(value: Double(vol), level: meter, muted: muted, hovering: hovering, label: "\(s.name(uid)) volume") { setVol(Float($0)) }
@@ -162,7 +172,7 @@ struct OutputRow: View {
                 if hovering || expanded || !ds.effects.slots.isEmpty {
                     IconButton(symbol: "slider.horizontal.3", help: "Effects for \(s.name(uid))", active: !ds.effects.isEmpty) { showEffects = true }
                         .popover(isPresented: $showEffects) { EffectsEditor(target: .output(uid)).environmentObject(state) }
-                    IconButton(symbol: expanded ? "chevron.up" : "chevron.down", help: "Delay, balance and pairing") { expanded.toggle() }
+                    IconButton(symbol: expanded ? "chevron.up" : "chevron.down", help: "Delay, balance, role and channels") { expanded.toggle() }
                 }
                 Image(systemName: selected ? "checkmark.circle.fill" : "circle")
                     .foregroundStyle(selected ? AnyShapeStyle(state.ui.accentFill) : AnyShapeStyle(Color.secondary.opacity(0.5)))
@@ -178,6 +188,7 @@ struct OutputRow: View {
                     }
                 }.padding(.leading, 28)
             }
+            RoutedAppRows(uid: uid).padding(.leading, 28)
             if expanded { OutputDetails(uid: uid).padding(.leading, 28) }
         }
         .padding(.vertical, 2)
@@ -214,6 +225,11 @@ struct OutputDetails: View {
                 LevelSlider(value: ds.delayMs, range: 0...500, locked: !processing, hovering: true, label: "Delay") { v in s.edit(uid) { $0.delayMs = (v / 5).rounded() * 5 } }
                 Text("\(Int(ds.delayMs)) ms").monospacedDigit().frame(width: 52, alignment: .trailing)
             }
+            let auto = s.autoDelay(uid)
+            if auto >= 1 {
+                Text("Plus \(Int(auto.rounded())) ms added automatically to line up with slower speakers")
+                    .font(.caption2).foregroundStyle(.secondary)
+            }
             HStack {
                 Text("Balance").frame(width: 56, alignment: .leading)
                 LevelSlider(value: ds.balance, range: -1...1, marker: 0, locked: !processing, hovering: true, label: "Balance") { v in
@@ -222,17 +238,127 @@ struct OutputDetails: View {
                 Text(ds.balance == 0 ? "Centre" : ds.balance < 0 ? "L \(Int(-ds.balance * 100))" : "R \(Int(ds.balance * 100))")
                     .monospacedDigit().frame(width: 52, alignment: .trailing)
             }
-            if s.activeGroup.count > 1 {
-                Picker("Plays", selection: Binding(get: { ds.role }, set: { r in s.edit(uid) { $0.role = r } })) {
-                    Text("Stereo").tag(0); Text("Left channel").tag(1); Text("Right channel").tag(2)
-                }.pickerStyle(.segmented).disabled(!processing).help("Make two speakers a stereo pair")
+            if s.activeGroup.count > 1 && s.isSelected(uid) {
+                Picker("Role", selection: Binding(get: { ds.speakerRole }, set: { s.setRole(uid, $0) })) {
+                    Text(SpeakerRole.full.title).tag(SpeakerRole.full)
+                    ForEach(s.settings.layout.roles) { Text($0.title).tag($0) }
+                }.disabled(!processing).help("What this speaker plays in the \(s.settings.layout.title) layout")
             }
+            ChannelTools(uid: uid).disabled(!processing)
             if !processing {
                 PermissionHint()
             }
         }
         .font(.system(size: 11))
         .onTapGesture {}
+    }
+}
+
+/// Layout chooser, test and swap for a group of speakers (B-22, B-23).
+struct LayoutBar: View {
+    @EnvironmentObject var state: AppState
+    var body: some View {
+        let s = state.sound
+        VStack(alignment: .leading, spacing: 3) {
+            HStack(spacing: 6) {
+                Menu {
+                    Picker("Layout", selection: Binding(get: { s.settings.layout }, set: { s.setLayout($0) })) {
+                        ForEach(SpeakerLayout.allCases) { Text($0.title).tag($0) }
+                    }.pickerStyle(.inline)
+                    Divider()
+                    Button("Swap Left and Right Speakers") { s.swapSides() }
+                    Button("Clear Speaker Roles") { s.clearRoles() }
+                } label: {
+                    Label(s.settings.layout.title, systemImage: "hifispeaker.2").font(.caption)
+                }
+                .menuStyle(.borderlessButton).fixedSize().help("Speaker layout: give speakers roles in their rows (expand a row)")
+                Spacer()
+                if s.channelTest != nil {
+                    Button("Stop Test") { s.stopChannelTest() }.controlSize(.small)
+                } else if !s.effectiveRoles.isEmpty {
+                    Button("Test Speakers") { if let e = s.startChannelTest(nil) { s.notice = e } }.controlSize(.small)
+                        .help("A quiet tone on each speaker of the layout in turn")
+                }
+            }
+            if let note = s.layoutNote {
+                Text(note).font(.caption2).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            }
+            let unstable = s.unstableLayoutSpeakers
+            if !unstable.isEmpty {
+                Label("\(unstable.map(s.name).joined(separator: ", ")): Bluetooth timing wanders, so the stereo image may move.",
+                      systemImage: "exclamationmark.triangle").font(.caption2).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
+            }
+        }
+    }
+}
+
+/// Test tone, swap, physical channels and reset for one speaker (B-23).
+struct ChannelTools: View {
+    @EnvironmentObject var state: AppState
+    let uid: String
+    var body: some View {
+        let s = state.sound
+        let ds = s.deviceSettings(uid)
+        let count = s.device(uid)?.outputChannels ?? 2
+        let testing = s.channelTest?.current.uid == uid
+        HStack(spacing: 6) {
+            Button(testing ? "Stop" : "Test L/R") {
+                if testing { s.stopChannelTest() } else if let e = s.startChannelTest(uid) { s.notice = e }
+            }.controlSize(.small).help("A quiet tone on the left channel, then the right")
+            Toggle("Swap L/R", isOn: Binding(get: { ds.swapChannels }, set: { s.setSwapChannels(uid, $0) }))
+                .toggleStyle(.checkbox).controlSize(.small)
+            Spacer()
+            if ds.hasChannelChanges {
+                Button("Reset Channels") { s.resetChannels(uid) }.controlSize(.small).help("Back to the device's own left and right")
+            }
+        }
+        if count > 2 {
+            let channels = Array(1...min(count, 32))
+            if s.effectiveRole(uid) != .full {
+                Picker("Physical channel", selection: Binding(get: { ds.leftChannel ?? 0 }, set: { c in
+                    s.setPhysicalChannels(uid, left: c == 0 ? nil : c, right: c == 0 ? nil : c)
+                })) {
+                    Text("Default").tag(0)
+                    ForEach(channels, id: \.self) { Text("Channel \($0)").tag($0) }
+                }
+            } else {
+                HStack {
+                    Picker("Left", selection: Binding(get: { ds.leftChannel ?? 0 }, set: { c in s.setPhysicalChannels(uid, left: c == 0 ? nil : c, right: ds.rightChannel) })) {
+                        Text("Default").tag(0)
+                        ForEach(channels, id: \.self) { Text("Channel \($0)").tag($0) }
+                    }
+                    Picker("Right", selection: Binding(get: { ds.rightChannel ?? 0 }, set: { c in s.setPhysicalChannels(uid, left: ds.leftChannel, right: c == 0 ? nil : c) })) {
+                        Text("Default").tag(0)
+                        ForEach(channels, id: \.self) { Text("Channel \($0)").tag($0) }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// An output that isn't connected (B-21): name, last sample rate, and whether it rejoins the group.
+struct OfflineOutputRow: View {
+    @EnvironmentObject var state: AppState
+    let uid: String
+    var body: some View {
+        let s = state.sound
+        let inGroup = s.settings.group.contains(uid)
+        HStack(spacing: 6) {
+            Image(systemName: "bolt.horizontal.circle").foregroundStyle(.tertiary).frame(width: 20)
+            Text(s.name(uid)).foregroundStyle(.tertiary).lineLimit(1)
+            Text("(Offline output)").font(.caption2).foregroundStyle(.tertiary)
+            Spacer()
+            if let r = s.lastSampleRate(uid) {
+                Text(String(format: "%g kHz", r / 1000)).font(.caption2.monospacedDigit()).foregroundStyle(.tertiary).help("Sample rate when last connected")
+            }
+            if inGroup { Image(systemName: "arrow.uturn.left.circle").font(.caption2).foregroundStyle(.tertiary) }
+        }
+        .font(.system(size: 12))
+        .help(inGroup ? "In the group: plays again when it reconnects" : "Not connected. It keeps its place in lists and presets.")
+        .contextMenu {
+            Button("Forget \(s.name(uid))") { s.forgetDevice(uid) }
+        }
     }
 }
 
@@ -281,7 +407,12 @@ struct DeviceMenu: View {
                 Button { s.edit(uid) { $0.icon = c.1 } } label: { Label(c.0, systemImage: c.1) }
             }
         }
-        Button("Hide") { s.edit(uid) { $0.hidden = true } }
+        if output {
+            // L-11: an output an app plays on can't be hidden by accident (the notice says why).
+            Button("Hide") { s.hideOutput(uid) }
+        } else {
+            Button("Hide") { s.edit(uid) { $0.hidden = true } }
+        }
         Divider()
         Button("Move to Top") { s.move(uid, .top, among: list) }
         Button("Move Up") { s.move(uid, .up, among: list) }
@@ -438,6 +569,16 @@ struct InputCard: View {
         Card(card: .input) {
             VStack(spacing: 4) {
                 ForEach(s.visibleInputs) { d in InputRow(device: d) }
+                if let uid = s.bluetoothLockConflict {
+                    HStack(alignment: .top, spacing: 6) {
+                        Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+                        Text("Lock microphone can't keep \(s.name(uid)) while “Keep headphones in high quality” is on.")
+                            .font(.caption).fixedSize(horizontal: false, vertical: true)
+                        Spacer(minLength: 0)
+                        Button("Turn Off") { s.resolveBluetoothLockConflict() }.controlSize(.small)
+                            .help("Turns off “Keep headphones in high quality” and goes back to the locked microphone")
+                    }
+                }
             }
         }
     }

@@ -74,4 +74,90 @@ final class EffectsTests: XCTestCase {
         // Output 1: right speaker of a pair plays the right channel on both sides.
         XCTAssertEqual(out1[0], 0.25, accuracy: 1e-6); XCTAssertEqual(out1[1], 0.25, accuracy: 1e-6)
     }
+    /// Renders constant L = 0.5, R = 0.25 through `count` outputs set up by `setup`, one stereo buffer each.
+    private func render(outputs count: Int, frames: UInt32, setup: (UnsafeMutablePointer<gsd_engine>, UnsafeMutablePointer<gsd_output>) -> Void) -> [[Float]] {
+        let e = gsd_engine_create(48_000)!
+        defer { gsd_engine_destroy(e) }
+        var input = [Float](repeating: 0, count: Int(frames) * 2)
+        for i in 0..<Int(frames) { input[2 * i] = 0.5; input[2 * i + 1] = 0.25 }
+        var outs = [[Float]](repeating: [Float](repeating: 9, count: Int(frames) * 2), count: count)
+        let outPtr = UnsafeMutableRawPointer(e).advanced(by: MemoryLayout<gsd_engine>.offset(of: \gsd_engine.outputs)!)
+            .assumingMemoryBound(to: gsd_output.self)
+        e.pointee.sourceCount = 1
+        e.pointee.outputCount = Int32(count)
+        e.pointee.sources.0 = gsd_source()
+        e.pointee.sources.0.active = 1
+        e.pointee.sources.0.left = gsd_place(buffer: 0, offset: 0, stride: 2)
+        e.pointee.sources.0.right = gsd_place(buffer: 0, offset: 1, stride: 2)
+        e.pointee.sources.0.gain = 1; e.pointee.sources.0.current = 1
+        e.pointee.sources.0.routes = (1 << UInt64(count)) - 1
+        for k in 0..<count {
+            var o = gsd_output()
+            o.active = 1; o.gain = 1; o.current = 1
+            o.left = gsd_place(buffer: Int32(k), offset: 0, stride: 2)
+            o.right = gsd_place(buffer: Int32(k), offset: 1, stride: 2)
+            outPtr[k] = o
+        }
+        setup(e, outPtr)
+        let inList = AudioBufferList.allocate(maximumBuffers: 1)
+        let outList = AudioBufferList.allocate(maximumBuffers: count)
+        input.withUnsafeMutableBytes { inRaw in
+            inList[0] = AudioBuffer(mNumberChannels: 2, mDataByteSize: UInt32(inRaw.count), mData: inRaw.baseAddress)
+            let raws = (0..<count).map { _ in UnsafeMutableRawPointer.allocate(byteCount: Int(frames) * 8, alignment: 4) }
+            for k in 0..<count { outList[k] = AudioBuffer(mNumberChannels: 2, mDataByteSize: frames * 8, mData: raws[k]) }
+            gsd_engine_render(e, UnsafePointer(inList.unsafeMutablePointer), outList.unsafeMutablePointer, frames)
+            for k in 0..<count {
+                outs[k] = Array(UnsafeBufferPointer(start: raws[k].assumingMemoryBound(to: Float.self), count: Int(frames) * 2))
+                raws[k].deallocate()
+            }
+        }
+        free(inList.unsafeMutablePointer); free(outList.unsafeMutablePointer)
+        return outs
+    }
+
+    func testSurroundRolesSwapAndSubwoofer() {
+        let frames: UInt32 = 4800
+        let out = render(outputs: 4, frames: frames) { e, o in
+            o[0].role = 3                       // centre: the middle of left and right
+            o[1].role = 4; o[1].swap = 1        // left surround, swapped (still the left signal on both)
+            o[2].swap = 1                       // full stereo, swapped
+            o[3].role = 6                       // subwoofer: low-passed middle
+            gsd_output_alloc_delay(e, 3, 0.1)
+        }
+        let last = Int(frames) - 1
+        XCTAssertEqual(out[0][0], 0.375, accuracy: 1e-6); XCTAssertEqual(out[0][1], 0.375, accuracy: 1e-6)
+        XCTAssertEqual(out[1][0], 0.5, accuracy: 1e-6); XCTAssertEqual(out[1][1], 0.5, accuracy: 1e-6)
+        XCTAssertEqual(out[2][0], 0.25, accuracy: 1e-6); XCTAssertEqual(out[2][1], 0.5, accuracy: 1e-6)
+        XCTAssertLessThan(out[3][0], 0.05, "the low-pass starts from silence")
+        XCTAssertEqual(out[3][2 * last], 0.375, accuracy: 0.01, "and settles on the steady level")
+    }
+
+    func testTestToneReplacesTheSoundOnOneSide() {
+        let out = render(outputs: 2, frames: 2048) { e, o in
+            o[1].swap = 1
+            e.pointee.testOutput = 1
+            e.pointee.testSide = 1      // left, which a swapped speaker plays on its right channel
+        }
+        XCTAssertEqual(out[0][0], 0.5, accuracy: 1e-6, "other outputs keep playing")
+        let left = stride(from: 0, to: out[1].count, by: 2).map { out[1][$0] }
+        let right = stride(from: 1, to: out[1].count, by: 2).map { out[1][$0] }
+        XCTAssertEqual(left.map(abs).max() ?? 1, 0, accuracy: 1e-6)
+        XCTAssertEqual(right.map(abs).max() ?? 0, 0.1, accuracy: 0.002)
+    }
+
+    func testHealthCountersSeeMissingInput() {
+        let e = gsd_engine_create(48_000)!
+        defer { gsd_engine_destroy(e) }
+        e.pointee.inputsNeeded = 1
+        let outList = AudioBufferList.allocate(maximumBuffers: 1)
+        var buf = [Float](repeating: 0, count: 128)
+        buf.withUnsafeMutableBytes { raw in
+            outList[0] = AudioBuffer(mNumberChannels: 2, mDataByteSize: UInt32(raw.count), mData: raw.baseAddress)
+            gsd_engine_render(e, nil, outList.unsafeMutablePointer, 64)
+            gsd_engine_render(e, nil, outList.unsafeMutablePointer, 64)
+        }
+        free(outList.unsafeMutablePointer)
+        XCTAssertEqual(e.pointee.renders, 2)
+        XCTAssertEqual(e.pointee.starved, 2)
+    }
 }
